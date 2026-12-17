@@ -2626,7 +2626,7 @@ class _AboutState extends State<_About> {
       final myId = await bind.mainGetMyId();
       return {
         'license': license,
-        'version': version,
+        'version': isWindows && !isWeb ? '$version-jiusi.1' : version,
         'buildDate': buildDate,
         'fingerprint': fingerprint,
         'myId': myId

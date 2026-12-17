@@ -81,6 +81,8 @@ lazy_static::lazy_static! {
 }
 
 pub mod shortcuts;
+#[cfg(all(windows, feature = "flutter"))]
+pub(crate) mod swap_alt_meta;
 
 pub mod client {
     use super::*;
@@ -384,6 +386,10 @@ pub mod client {
         if is_long_press(&event) {
             return;
         }
+        #[cfg(all(windows, feature = "flutter"))]
+        let keyboard_mode = swap_alt_meta::chord_mode(keyboard_mode, || {
+            flutter::get_cur_session().is_some_and(|s| s.swap_alt_meta_enabled())
+        });
         let peer = get_peer_platform().to_lowercase();
         for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
             send_key_event(&key_event);
@@ -419,6 +425,10 @@ pub mod client {
         if is_long_press(&event) {
             return;
         }
+        #[cfg(all(windows, feature = "flutter"))]
+        let keyboard_mode = swap_alt_meta::chord_mode(keyboard_mode, || {
+            session.swap_alt_meta_enabled()
+        });
         let peer = session.peer_platform().to_lowercase();
         for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
             session.send_key_event(&key_event);

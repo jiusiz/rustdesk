@@ -697,6 +697,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn swap_modifier_key(&self, msg: &mut KeyEvent) {
+        #[cfg(all(windows, feature = "flutter"))]
+        if self.swap_alt_meta_enabled() {
+            keyboard::swap_alt_meta::swap_key(msg);
+            return;
+        }
         let allow_swap_key = self.get_toggle_option("allow_swap_key".to_string());
         if allow_swap_key {
             if let Some(key_event::Union::ControlKey(ck)) = msg.union {
@@ -1938,6 +1943,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn swap_modifier_mouse(&self, msg: &mut base::protos::message::MouseEvent) {
+        #[cfg(all(windows, feature = "flutter"))]
+        if self.swap_alt_meta_enabled() {
+            keyboard::swap_alt_meta::swap_modifiers(&mut msg.modifiers);
+            return;
+        }
         let allow_swap_key = self.get_toggle_option("allow_swap_key".to_string());
         if allow_swap_key {
             msg.modifiers = msg

@@ -999,6 +999,41 @@ mod tests {
         e
     }
 
+    #[cfg(all(windows, feature = "flutter"))]
+    #[test]
+    fn translate_sends_alt_c_as_command_c_instead_of_text() {
+        use crate::{client::Data, flutter::FlutterSession};
+        use base::config::keys::OPTION_SWAP_ALT_META;
+        use rdev::Key;
+
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let session = FlutterSession::default();
+        {
+            let mut lc = session.lc.write().unwrap();
+            let config = lc.get_config();
+            config.info.platform = "Mac OS".into();
+            config.allow_swap_key.v = false;
+            config.options.insert(OPTION_SWAP_ALT_META.into(), "Y".into());
+        }
+        let (tx, mut rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        *session.sender.write().unwrap() = Some(tx);
+        let mut c = make_press(Key::KeyC);
+        c.unicode = Some(rdev::UnicodeInfo {
+            name: Some("c".into()),
+            unicode: vec![99],
+            is_dead: false,
+        });
+        for event in [make_press(Key::Alt), c, make_release(Key::KeyC), make_release(Key::Alt)] {
+            super::super::client::process_event_with_session(
+                "translate", &event, Some(0), &session, SID_A,
+            );
+        }
+        for (code, down) in [(55, true), (8, true), (8, false), (55, false)] {
+            let Data::Message(msg) = rx.try_recv().unwrap() else { panic!("expected key event") };
+            assert_eq!((msg.key_event().chr(), msg.key_event().down), (code, down));
+        }
+    }
+
     /// Holding the chord modifiers and pressing two bound keys must fire both
     /// actions once each: releasing the modifiers on the remote must not clear
     /// them locally, and overlapping fired keys each own their repeats and

@@ -1370,6 +1370,21 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
         actionId: kShortcutActionToggleSwapCtrlCmd,
         onChanged: enabled ? onChanged : null,
         child: Text(translate('Swap control-command key'))));
+    if (isWindows &&
+        !isWeb &&
+        isDefaultConn &&
+        enabled &&
+        pi.platform == kPeerPlatformMacOS) {
+      const swapAltMeta = 'swap_alt_meta';
+      v.add(TToggleMenu(
+          value: bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: swapAltMeta),
+          onChanged: (value) {
+            if (value == null) return;
+            bind.sessionToggleOption(sessionId: sessionId, value: swapAltMeta);
+          },
+          child: Text(translate('Swap Option and Command keys'))));
+    }
   }
 
   // Relative mouse mode (gaming mode).

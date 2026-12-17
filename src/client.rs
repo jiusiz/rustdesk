@@ -3289,6 +3289,17 @@ impl LoginConfigHandler {
             config.show_quality_monitor.v = !config.show_quality_monitor.v;
         } else if name == "allow_swap_key" {
             config.allow_swap_key.v = !config.allow_swap_key.v;
+            #[cfg(all(windows, feature = "flutter"))]
+            if config.allow_swap_key.v {
+                config.options.remove(keys::OPTION_SWAP_ALT_META);
+            }
+        } else if cfg!(all(windows, feature = "flutter")) && name == keys::OPTION_SWAP_ALT_META {
+            if config.options.remove(&name).is_none() {
+                config.allow_swap_key.v = false;
+                config.options.insert(name, "Y".into());
+            }
+            self.save_config(config);
+            return None;
         } else if name == "view-only" {
             config.view_only.v = !config.view_only.v;
             let f = |b: bool| {
