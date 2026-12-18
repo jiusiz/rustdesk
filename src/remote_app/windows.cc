@@ -78,7 +78,7 @@ struct Desktop {
     HWND picker = nullptr, search = nullptr;
     WNDPROC editProc = nullptr;
     UINT dpi = 96;
-    HFONT font = nullptr, small = nullptr, heading = nullptr, searchFont = nullptr, symbol = nullptr;
+    HFONT font = nullptr, smallFont = nullptr, heading = nullptr, searchFont = nullptr, symbol = nullptr;
     std::vector<size_t> filtered;
     std::wstring notice, searchLabel;
     int selected = 0, hover = -1;
@@ -278,7 +278,7 @@ void drawChoice(HDC dc, RECT r, const Choice &c, bool selected, bool hover) {
     DrawText(dc, c.name.c_str(), -1, &r, style);
     if (!c.detail.empty()) {
         r.top += desk.dip(18);
-        SelectObject(dc, desk.small);
+        SelectObject(dc, desk.smallFont);
         SetTextColor(dc, RGB(87, 101, 123));
         DrawText(dc, c.detail.c_str(), -1, &r, style);
     }
@@ -368,7 +368,7 @@ void scalePicker(UINT dpi) {
         font = next;
     };
     replace(desk.font, 13, FW_MEDIUM, L"Segoe UI");
-    replace(desk.small, 12, FW_NORMAL, L"Segoe UI");
+    replace(desk.smallFont, 12, FW_NORMAL, L"Segoe UI");
     replace(desk.heading, 14, FW_SEMIBOLD, L"Segoe UI");
     replace(desk.searchFont, 17, FW_NORMAL, L"Segoe UI");
     replace(desk.symbol, 18, FW_NORMAL, L"Segoe MDL2 Assets");
@@ -1035,7 +1035,7 @@ extern "C" bool ra_win_poll(Input *input) {
 extern "C" void ra_win_end() {
     while (!desk.views.empty()) ra_win_close(desk.views.begin()->first.first, 0);
     if (desk.picker) DestroyWindow(desk.picker);
-    for (auto font : {desk.font, desk.small, desk.heading, desk.searchFont, desk.symbol})
+    for (auto font : {desk.font, desk.smallFont, desk.heading, desk.searchFont, desk.symbol})
         if (font) DeleteObject(font);
     if (desk.factory) desk.factory->Release();
 }
