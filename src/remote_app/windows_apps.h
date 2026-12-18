@@ -31,13 +31,14 @@ static bool identify(const std::wstring &path, BY_HANDLE_FILE_INFORMATION &info)
     CloseHandle(file);
     return ok;
 }
-static std::vector<uint8_t> programIcon(const std::wstring &path) {
+static std::vector<uint8_t> programIcon(const std::wstring &path, int side) {
     SHFILEINFOW info{};
-    if (!SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_SMALLICON)) return {};
+    UINT size = side == 24 ? SHGFI_SMALLICON : SHGFI_LARGEICON;
+    if (!SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | size)) return {};
     BITMAPINFO format{};
     format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    format.bmiHeader.biWidth = 24;
-    format.bmiHeader.biHeight = -24;
+    format.bmiHeader.biWidth = side;
+    format.bmiHeader.biHeight = -side;
     format.bmiHeader.biPlanes = 1;
     format.bmiHeader.biBitCount = 32;
     HDC dc = CreateCompatibleDC(nullptr);
@@ -46,11 +47,11 @@ static std::vector<uint8_t> programIcon(const std::wstring &path) {
     std::vector<uint8_t> result;
     if (dc && bitmap && bits) {
         auto old = SelectObject(dc, bitmap);
-        memset(bits, 0, 24 * 24 * 4);
-        if (DrawIconEx(dc, 0, 0, info.hIcon, 24, 24, 0, nullptr, DI_NORMAL)) {
+        memset(bits, 0, side * side * 4);
+        if (DrawIconEx(dc, 0, 0, info.hIcon, side, side, 0, nullptr, DI_NORMAL)) {
             GdiFlush();
             auto p = static_cast<uint8_t *>(bits);
-            result.assign(p, p + 24 * 24 * 4);
+            result.assign(p, p + side * side * 4);
         }
         SelectObject(dc, old);
     }
@@ -60,6 +61,7 @@ static std::vector<uint8_t> programIcon(const std::wstring &path) {
     return result;
 }
 struct Scan {
+    int iconSize = 24;
     std::map<uint64_t, Installed> entries;
     std::vector<std::wstring> running;
     std::wstring self = executable(GetCurrentProcessId());
@@ -102,7 +104,7 @@ struct Scan {
             app.name.resize(app.name.size() - 4);
             app.running =
                 std::any_of(running.begin(), running.end(), [&](auto &p) { return same(p, app.path); });
-            app.icon = programIcon(app.path);
+            app.icon = programIcon(app.path, iconSize);
             uint64_t token = 0;
             if (!BCryptGenRandom(nullptr, reinterpret_cast<BYTE *>(&token), sizeof(token),
                                  BCRYPT_USE_SYSTEM_PREFERRED_RNG) &&

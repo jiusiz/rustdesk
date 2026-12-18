@@ -28,7 +28,8 @@ static SCStreamConfiguration *configuration(SCContentFilter *filter, CGRect rect
         cfg.channelCount = 2;
     }
     cfg.ignoreShadowsSingleWindow = YES;
-    cfg.shouldBeOpaque = !popup;
+    // Preserve the window mask until the encoder can extend its actual edge color.
+    cfg.shouldBeOpaque = NO;
     cfg.queueDepth = 3;
     cfg.minimumFrameInterval = CMTimeMake(1, 60);
     return cfg;
@@ -461,21 +462,21 @@ extern "C" void ra_destroy(void *opaque) {
     }
 }
 
-extern "C" API_AVAILABLE(macos(14.0)) void ra_scan(void *opaque) {
+extern "C" API_AVAILABLE(macos(14.0)) void ra_scan(void *opaque, bool grid) {
     @autoreleasepool {
         SESSION;
         session.apps = nil;
         __weak RDAppSession *target = session;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                AppDirectory *apps = installedApplications();
+                AppDirectory *apps = installedApplications(grid ? 48 : 24);
                 target.scanned = apps;
             }
         });
     }
 }
 
-using InstalledItem = void (*)(void *, uint64_t, const char *, bool, const uint8_t *);
+using InstalledItem = void (*)(void *, uint64_t, const char *, bool, const uint8_t *, size_t);
 
 extern "C" API_AVAILABLE(macos(14.0)) bool ra_apps(void *opaque, InstalledItem add, void *context) {
     @autoreleasepool {
@@ -489,9 +490,32 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_apps(void *opaque, InstalledItem a
         }];
         for (NSNumber *key in ordered) {
             RDInstalledApp *app = apps[key];
-            add(context, key.unsignedLongLongValue, app.name.UTF8String, app.running, (const uint8_t *)app.icon.bytes);
+            add(context, key.unsignedLongLongValue, app.name.UTF8String, app.running, (const uint8_t *)app.icon.bytes, app.icon.length);
         }
         return true;
+    }
+}
+
+using WindowInfo = void (*)(void *, uint64_t, const char *, const uint8_t *, size_t);
+
+extern "C" API_AVAILABLE(macos(14.0)) void ra_window_info(void *opaque, uint32_t wid,
+                                                          WindowInfo emit, void *out) {
+    @autoreleasepool {
+        SESSION;
+        SCRunningApplication *owner = session.catalog[@(wid)].owningApplication;
+        if (!owner) return;
+        NSRunningApplication *process = [NSRunningApplication runningApplicationWithProcessIdentifier:owner.processID];
+        NSString *path = process.bundleURL.path;
+        for (NSNumber *token in session.apps) {
+            RDInstalledApp *app = session.apps[token];
+            if ([app.url.path isEqual:path]) {
+                emit(out, token.unsignedLongLongValue, owner.applicationName.UTF8String,
+                     (const uint8_t *)app.icon.bytes, app.icon.length);
+                return;
+            }
+        }
+        NSData *icon = path ? applicationIcon(path, 48) : nil;
+        emit(out, 0, owner.applicationName.UTF8String, (const uint8_t *)icon.bytes, icon.length);
     }
 }
 

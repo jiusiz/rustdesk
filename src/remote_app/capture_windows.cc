@@ -37,7 +37,7 @@ namespace Capture = ABI::Windows::Graphics::Capture;
 namespace Direct = ABI::Windows::Graphics::DirectX::Direct3D11;
 using ABI::Windows::Graphics::SizeInt32;
 using AddWindow = void (*)(void *, uint32_t, const char *);
-using AddApp = void (*)(void *, uint64_t, const char *, bool, const uint8_t *);
+using AddApp = void (*)(void *, uint64_t, const char *, bool, const uint8_t *, size_t);
 using Frame = void (*)(void *, const uint8_t *, size_t, uint32_t, uint32_t, int32_t, int32_t, uint32_t,
                        uint32_t);
 using Geometry = void (*)(void *, uint32_t, uint32_t, const char *);
@@ -470,10 +470,11 @@ extern "C" bool ra_audio(Session *ctx, uint32_t id, float *data, size_t n) {
     return root->audio->read(data, n);
 }
 
-extern "C" void ra_scan(Session *ctx) {
+extern "C" void ra_scan(Session *ctx, bool grid) {
     auto &dir = ctx->directory;
     if (dir.scan) dir.scan->cancelled = true;
     dir.scan = std::make_shared<Scan>();
+    dir.scan->iconSize = grid ? 48 : 24;
     auto task = new std::shared_ptr<Scan>(dir.scan);
     if (!QueueUserWorkItem(
             [](void *p) -> DWORD {
@@ -496,9 +497,31 @@ extern "C" bool ra_apps(Session *ctx, AddApp add, void *out) {
               [&](auto a, auto b) { return scan->entries.at(a).name < scan->entries.at(b).name; });
     for (auto token : order) {
         auto &app = scan->entries.at(token);
-        add(out, token, utf8(app.name).c_str(), app.running, app.icon.empty() ? nullptr : app.icon.data());
+        add(out, token, utf8(app.name).c_str(), app.running, app.icon.empty() ? nullptr : app.icon.data(), app.icon.size());
     }
     return true;
+}
+using WindowInfo = void (*)(void *, uint64_t, const char *, const uint8_t *, size_t);
+extern "C" void ra_window_info(Session *ctx, uint32_t wid, WindowInfo emit, void *out) {
+    auto it = ctx->catalog.find(wid);
+    if (it == ctx->catalog.end() || !it->second.live()) return;
+    auto path = executable(it->second.pid);
+    if (path.empty()) return;
+    const auto &scan = ctx->directory.scan;
+    if (scan && scan->finished) {
+        for (const auto &[token, entry] : scan->entries) {
+            if (same(path, entry.path)) {
+                emit(out, token, utf8(entry.name).c_str(), entry.icon.data(), entry.icon.size());
+                return;
+            }
+        }
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!identify(path, info)) return;
+    auto name = path.substr(path.find_last_of(L"\\") + 1);
+    name.resize(name.size() - 4);
+    auto icon = programIcon(path, 48);
+    emit(out, 0, utf8(name).c_str(), icon.empty() ? nullptr : icon.data(), icon.size());
 }
 extern "C" bool ra_launch(Session *ctx, uint64_t token, bool (*launch)(const wchar_t *, size_t)) {
     auto &dir = ctx->directory;

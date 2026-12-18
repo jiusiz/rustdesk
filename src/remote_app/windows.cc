@@ -66,18 +66,23 @@ struct Surface {
 
 using Key = std::pair<uint32_t, uint32_t>;
 struct Choice {
-    std::wstring name;
+    std::wstring name, title, detail;
+    int side = 0;
     uint32_t window = 0;
     uint64_t token = 0;
-    bool running = false;
     std::vector<uint8_t> icon;
 };
 
 struct Desktop {
     ID2D1Factory *factory = nullptr;
-    HWND picker = nullptr, list = nullptr, search = nullptr;
+    HWND picker = nullptr, search = nullptr;
+    WNDPROC editProc = nullptr;
     UINT dpi = 96;
-    HFONT font = nullptr;
+    HFONT font = nullptr, small = nullptr, heading = nullptr, searchFont = nullptr, symbol = nullptr;
+    std::vector<size_t> filtered;
+    std::wstring notice, searchLabel;
+    int selected = 0, hover = -1;
+    bool standalone = false;
     int dip(int value) const { return MulDiv(value, dpi, 96); }
     std::vector<Choice> choices;
     std::wstring windowLabel, runningLabel, installedLabel;
@@ -138,77 +143,211 @@ uint32_t modifiers() {
     return flags;
 }
 
+struct Grid {
+    RECT client{};
+    int top = desk.dip(70), bottom, columns, width, height = desk.dip(106), header = desk.dip(32);
+    int windows = 0, count = (int)desk.filtered.size(), split, extent, offset;
+    Grid() {
+        GetClientRect(desk.picker, &client);
+        bottom = std::max<int>(top, client.bottom - desk.dip(38));
+        int available = std::max<int>(1, client.right - desk.dip(32));
+        columns = std::max(1, available / desk.dip(116));
+        width = available / columns;
+        while (windows < count && desk.choices[desk.filtered[windows]].window) ++windows;
+        auto group = [&](int n) { return n ? header + ((n + columns - 1) / columns) * height : 0; };
+        split = group(windows);
+        extent = split + group(count - windows);
+        offset = GetScrollPos(desk.picker, SB_VERT);
+    }
+    RECT tile(int i) const {
+        int local = i < windows ? i : i - windows;
+        int x = desk.dip(16) + local % columns * width;
+        int y = top - offset + (i < windows ? 0 : split) + header + local / columns * height;
+        return {x, y, x + width, y + height};
+    }
+    RECT refresh() const {
+        return {client.right - desk.dip(60), desk.dip(14), client.right - desk.dip(16), desk.dip(58)};
+    }
+    int hit(POINT pt) const {
+        RECT button = refresh();
+        if (PtInRect(&button, pt)) return -2;
+        if (pt.y >= top && pt.y < bottom) {
+            for (int i = 0; i < count; ++i) {
+                RECT r = tile(i);
+                if (PtInRect(&r, pt)) return i;
+            }
+        }
+        return -1;
+    }
+    void scroll(int pos) const {
+        SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0,
+                        std::max(0, extent - 1), (UINT)(bottom - top), std::max(0, pos)};
+        SetScrollInfo(desk.picker, SB_VERT, &info, TRUE);
+        InvalidateRect(desk.picker, nullptr, FALSE);
+    }
+    void select(int i) const {
+        if (!count) return;
+        desk.selected = std::clamp(i, 0, count - 1);
+        RECT r = tile(desk.selected);
+        if (desk.selected == 0) scroll(0);
+        else if (r.top < top) scroll(offset + r.top - top);
+        else if (r.bottom > bottom) scroll(offset + r.bottom - bottom);
+        else InvalidateRect(desk.picker, nullptr, FALSE);
+    }
+    int vertical(int direction) const {
+        int i = desk.selected, next = i + direction * columns;
+        if (i < windows && direction > 0 && next >= windows && windows < count)
+            return windows + i % columns;
+        if (i >= windows && direction < 0 && next < windows && windows)
+            return std::min(windows - 1, (windows - 1) / columns * columns + (i - windows) % columns);
+        return next;
+    }
+};
+
 void filterChoices() {
     wchar_t query[257]{};
     GetWindowText(desk.search, query, 257);
-    SendMessage(desk.list, WM_SETREDRAW, FALSE, 0);
-    ListBox_ResetContent(desk.list);
+    auto matches = [&](const std::wstring &value) {
+        return !value.empty() && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+            value.c_str(), -1, query, -1, nullptr, nullptr, nullptr, 0) >= 0;
+    };
+    desk.filtered.clear();
     for (size_t i = 0; i < desk.choices.size(); ++i) {
-        auto &choice = desk.choices[i];
-        if (*query && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
-              choice.name.c_str(), -1, query, -1, nullptr, nullptr, nullptr, 0) < 0) continue;
-        int row = ListBox_AddString(desk.list, choice.name.c_str());
-        if (row >= 0) ListBox_SetItemData(desk.list, row, i);
+        const auto &c = desk.choices[i];
+        if (!*query || matches(c.name) || matches(c.title)) desk.filtered.push_back(i);
     }
-    ListBox_SetCurSel(desk.list, 0);
-    SendMessage(desk.list, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(desk.list, nullptr, TRUE);
+    desk.selected = 0;
+    desk.hover = -1;
+    Grid().scroll(0);
 }
 
 void choose() {
-    int index = ListBox_GetCurSel(desk.list);
-    if (index == LB_ERR) return;
-    size_t i = ListBox_GetItemData(desk.list, index);
-    if (i >= desk.choices.size()) return;
-    auto &choice = desk.choices[i];
-    if (choice.token)
-        desk.enqueue({0, 0, kLaunch, (uint32_t)choice.token, (uint32_t)(choice.token >> 32)});
+    if ((size_t)desk.selected >= desk.filtered.size()) return;
+    const auto &c = desk.choices[desk.filtered[desk.selected]];
+    if (c.token)
+        desk.enqueue({0, 0, kLaunch, (uint32_t)c.token, (uint32_t)(c.token >> 32)});
     else
-        desk.enqueue({0, 0, kOpen, choice.window});
+        desk.enqueue({0, 0, kOpen, c.window});
 }
 
-void drawChoice(const DRAWITEMSTRUCT &item) {
-    if (item.itemID == (UINT)-1 || item.itemData >= desk.choices.size()) return;
-    auto &choice = desk.choices[item.itemData];
-    bool selected = item.itemState & ODS_SELECTED;
-    int bg = selected ? COLOR_HIGHLIGHT : COLOR_WINDOW;
-    RECT r = item.rcItem;
-    HDC dc = item.hDC;
-    FillRect(dc, &r, GetSysColorBrush(bg));
-    if (!choice.icon.empty()) {
-        // Composite the premultiplied icon on the actual selection color.
-        uint8_t pixels[24 * 24 * 4];
-        COLORREF color = GetSysColor(bg);
-        for (size_t i = 0; i < sizeof(pixels); i += 4) {
-            int a = 255 - choice.icon[i + 3];
-            pixels[i] = choice.icon[i] + GetBValue(color) * a / 255;
-            pixels[i + 1] = choice.icon[i + 1] + GetGValue(color) * a / 255;
-            pixels[i + 2] = choice.icon[i + 2] + GetRValue(color) * a / 255;
+void roundBox(HDC dc, RECT r, COLORREF color, int radius) {
+    auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, color);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, desk.dip(radius * 2), desk.dip(radius * 2));
+    SelectObject(dc, pen);
+    SelectObject(dc, brush);
+}
+
+void drawChoice(HDC dc, RECT r, const Choice &c, bool selected, bool hover) {
+    int x = (r.left + r.right) / 2, y = r.top + desk.dip(9);
+    int side = desk.dip(48);
+    COLORREF bg = selected ? RGB(220, 235, 255) : hover ? RGB(234, 238, 245) : RGB(248, 249, 252);
+    InflateRect(&r, -desk.dip(3), -desk.dip(3));
+    if (selected || hover) roundBox(dc, r, bg, 13);
+    if (c.side) {
+        uint8_t pixels[48 * 48 * 4];
+        for (size_t i = 0; i < c.icon.size(); i += 4) {
+            int a = 255 - c.icon[i + 3];
+            pixels[i] = c.icon[i] + GetBValue(bg) * a / 255;
+            pixels[i + 1] = c.icon[i + 1] + GetGValue(bg) * a / 255;
+            pixels[i + 2] = c.icon[i + 2] + GetRValue(bg) * a / 255;
             pixels[i + 3] = 255;
         }
         BITMAPINFO bitmap{};
         bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bitmap.bmiHeader.biWidth = 24;
-        bitmap.bmiHeader.biHeight = -24;
+        bitmap.bmiHeader.biWidth = c.side;
+        bitmap.bmiHeader.biHeight = -c.side;
         bitmap.bmiHeader.biPlanes = 1;
         bitmap.bmiHeader.biBitCount = 32;
-        int side = desk.dip(24);
-        StretchDIBits(dc, r.left + desk.dip(6), (r.top + r.bottom - side) / 2, side, side,
-                      0, 0, 24, 24, pixels, &bitmap, DIB_RGB_COLORS, SRCCOPY);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchDIBits(dc, x - side / 2, y, side, side, 0, 0, c.side, c.side,
+                      pixels, &bitmap, DIB_RGB_COLORS, SRCCOPY);
+    } else {
+        RECT icon{x - side / 2, y, x - side / 2 + side, y + side};
+        roundBox(dc, icon, RGB(82, 112, 171), 12);
+        SelectObject(dc, desk.searchFont);
+        SetTextColor(dc, RGB(255,255,255));
+        DrawText(dc, c.name.c_str(), 1, &icon, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
-    int saved = SaveDC(dc);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
-    r.left += desk.dip(38);
-    r.right -= desk.dip(10);
-    RECT label = r;
-    label.right -= desk.dip(90);
-    UINT style = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-    DrawText(dc, choice.name.c_str(), -1, &label, style);
-    if (!selected) SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-    const auto &state = !choice.token ? desk.windowLabel : choice.running ? desk.runningLabel : desk.installedLabel;
-    DrawText(dc, state.c_str(), -1, &r, style | DT_RIGHT);
-    if (saved) RestoreDC(dc, saved);
+    UINT style = DT_SINGLELINE | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    SelectObject(dc, desk.font);
+    SetTextColor(dc, selected ? RGB(17, 69, 143) : RGB(31, 38, 53));
+    r.top = y + side + desk.dip(6);
+    DrawText(dc, c.name.c_str(), -1, &r, style);
+    if (!c.detail.empty()) {
+        r.top += desk.dip(18);
+        SelectObject(dc, desk.small);
+        SetTextColor(dc, RGB(87, 101, 123));
+        DrawText(dc, c.detail.c_str(), -1, &r, style);
+    }
+}
+
+void paintPicker() {
+    Grid g;
+    PAINTSTRUCT ps{};
+    auto target = BeginPaint(desk.picker, &ps);
+    auto dc = CreateCompatibleDC(target);
+    auto bitmap = CreateCompatibleBitmap(target, g.client.right, g.client.bottom);
+    if (dc && bitmap) {
+        auto old = SelectObject(dc, bitmap);
+        SetBkMode(dc, TRANSPARENT);
+        SetDCBrushColor(dc, RGB(248,249,252));
+        FillRect(dc, &g.client, (HBRUSH)GetStockObject(DC_BRUSH));
+        RECT box{desk.dip(16),desk.dip(14),g.client.right - desk.dip(68),desk.dip(58)};
+        roundBox(dc, box, GetFocus() == desk.search ? RGB(105,161,234) : RGB(206,214,225), 12);
+        InflateRect(&box, -desk.dip(1), -desk.dip(1));
+        roundBox(dc, box, RGB(255,255,255), 11);
+        auto button = g.refresh();
+        roundBox(dc, button, desk.hover == -2 ? RGB(215,230,250) : RGB(232,238,247), 12);
+        SetTextColor(dc, RGB(51,91,156));
+        SelectObject(dc, desk.symbol);
+        DrawText(dc, L"\uE72C", 1, &button, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        box.right = box.left + desk.dip(40);
+        DrawText(dc, L"\uE721", 1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        int saved = SaveDC(dc);
+        IntersectClipRect(dc, 0, g.top, g.client.right, g.bottom);
+        auto section = [&](int y, const std::wstring &name, int n) {
+            if (!n) return;
+            RECT r{desk.dip(22),g.top + y - g.offset,g.client.right - desk.dip(22),g.top + y - g.offset + g.header};
+            SelectObject(dc, desk.heading);
+            SetTextColor(dc, RGB(68,80,105));
+            std::wstring label = name + L"   " + std::to_wstring(n);
+            DrawText(dc, label.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        };
+        section(0, desk.windowLabel, g.windows);
+        section(g.split, desk.installedLabel, g.count - g.windows);
+        if (!g.count && GetWindowTextLength(desk.search)) {
+            RECT r{0,g.top,g.client.right,g.bottom};
+            SelectObject(dc, desk.font);
+            SetTextColor(dc, RGB(86,100,120));
+            auto empty = desk.searchLabel + L"   ·   0";
+            DrawText(dc, empty.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
+        for (int i = 0; i < g.count; ++i) {
+            RECT r = g.tile(i);
+            if (r.top >= g.bottom) break;
+            if (r.bottom > g.top)
+                drawChoice(dc, r, desk.choices[desk.filtered[i]], i == desk.selected, i == desk.hover);
+        }
+        if (saved) RestoreDC(dc, saved);
+        RECT footer{0,g.bottom,g.client.right,g.client.bottom};
+        SetDCBrushColor(dc, RGB(238,242,248));
+        FillRect(dc, &footer, (HBRUSH)GetStockObject(DC_BRUSH));
+        InflateRect(&footer, -desk.dip(20), 0);
+        SetTextColor(dc, RGB(77,93,116));
+        SelectObject(dc, desk.font);
+        const auto &hint = desk.hover < 0 || desk.hover >= g.count ? desk.notice
+            : g.windows > desk.hover ? desk.choices[desk.filtered[desk.hover]].title
+                                     : desk.choices[desk.filtered[desk.hover]].name;
+        DrawText(dc, hint.c_str(), -1, &footer, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        BitBlt(target, 0, 0, g.client.right, g.client.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    EndPaint(desk.picker, &ps);
 }
 
 UINT windowDpi(HWND hwnd) {
@@ -219,16 +358,20 @@ UINT windowDpi(HWND hwnd) {
 
 void scalePicker(UINT dpi) {
     desk.dpi = dpi;
-    auto font = CreateFont(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    if (font) {
-        for (auto child : {desk.search, desk.list})
-            SendMessage(child, WM_SETFONT, (WPARAM)font, TRUE);
-        if (desk.font) DeleteObject(desk.font);
-        desk.font = font;
-    }
-    SendMessage(desk.list, LB_SETITEMHEIGHT, 0, desk.dip(34));
+    auto replace = [&](HFONT &font, int size, int weight, const wchar_t *face) {
+        auto next = CreateFont(-desk.dip(size), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+        if (!next) return;
+        if (&font == &desk.searchFont) SendMessage(desk.search, WM_SETFONT, (WPARAM)next, TRUE);
+        if (font) DeleteObject(font);
+        font = next;
+    };
+    replace(desk.font, 13, FW_MEDIUM, L"Segoe UI");
+    replace(desk.small, 12, FW_NORMAL, L"Segoe UI");
+    replace(desk.heading, 14, FW_SEMIBOLD, L"Segoe UI");
+    replace(desk.searchFont, 17, FW_NORMAL, L"Segoe UI");
+    replace(desk.symbol, 18, FW_NORMAL, L"Segoe MDL2 Assets");
 }
 
 void requestSize(Surface &v) {
@@ -278,6 +421,163 @@ bool printable(WPARAM key) {
 
 bool layered(Surface &view, const void *pixels);
 
+// Older edit controls do not implement EM_SETCUEBANNER.
+LRESULT CALLBACK searchWithHint(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto result = CallWindowProc(desk.editProc, hwnd, msg, wp, lp);
+    if (msg == WM_PAINT && !GetWindowTextLength(hwnd)) {
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        auto dc = GetDC(hwnd);
+        if (dc) {
+            auto font = SelectObject(dc, desk.searchFont);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(111,124,145));
+            DrawText(dc, desk.searchLabel.c_str(), -1, &r, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, font);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    return result;
+}
+
+LRESULT pickerMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!desk.search) return DefWindowProc(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_CLOSE:
+            ShowWindow(hwnd, SW_HIDE);
+            desk.enqueue({0, 0, desk.standalone ? kClose : kDismiss});
+            return 0;
+        case WM_GETMINMAXINFO:
+            reinterpret_cast<MINMAXINFO *>(lp)->ptMinTrackSize = {desk.dip(350), desk.dip(310)};
+            return 0;
+        case WM_DPICHANGED: {
+            scalePicker(HIWORD(wp));
+            auto r = reinterpret_cast<RECT *>(lp);
+            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+            return 0;
+        }
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED) {
+                MoveWindow(desk.search, desk.dip(58), desk.dip(24),
+                           std::max(1, LOWORD(lp) - desk.dip(140)), desk.dip(25), TRUE);
+                Grid grid;
+                grid.scroll(grid.offset);
+            }
+            return 0;
+        case WM_COMMAND:
+            if ((HWND)lp == desk.search && HIWORD(wp) == EN_CHANGE) filterChoices();
+            if (HIWORD(wp) == EN_KILLFOCUS || HIWORD(wp) == EN_SETFOCUS) InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_CTLCOLOREDIT:
+            SetBkColor((HDC)wp, RGB(255,255,255));
+            SetTextColor((HDC)wp, RGB(25,35,54));
+            return (LRESULT)GetStockObject(WHITE_BRUSH);
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: paintPicker(); return 0;
+        case WM_MOUSEWHEEL: {
+            Grid grid;
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            grid.scroll(grid.offset - delta * grid.height / WHEEL_DELTA);
+            desk.hover = -1;
+            return 0;
+        }
+        case WM_VSCROLL: {
+            SCROLLINFO si{sizeof(si), SIF_ALL};
+            GetScrollInfo(hwnd, SB_VERT, &si);
+            switch (LOWORD(wp)) {
+                case SB_LINEUP: si.nPos -= desk.dip(32); break;
+                case SB_LINEDOWN: si.nPos += desk.dip(32); break;
+                case SB_PAGEUP: si.nPos -= (int)si.nPage; break;
+                case SB_PAGEDOWN: si.nPos += (int)si.nPage; break;
+                case SB_THUMBTRACK: case SB_THUMBPOSITION: si.nPos = si.nTrackPos; break;
+                case SB_TOP: si.nPos = 0; break;
+                case SB_BOTTOM: si.nPos = si.nMax; break;
+                default: return 0;
+            }
+            Grid().scroll(si.nPos);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            desk.hover = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            Grid grid;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int i = grid.hit(pt);
+            if (msg == WM_MOUSEMOVE) {
+                if (desk.hover != i) {
+                    desk.hover = i;
+                    TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&track);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                if (i == -2) SetCursor(LoadCursor(nullptr, IDC_HAND));
+            } else if (i == -2) {
+                desk.enqueue({0, 0, kRefresh});
+            } else if (i >= 0) {
+                SetFocus(hwnd);
+                grid.select(i);
+                if (msg == WM_LBUTTONDBLCLK) choose();
+            } else if (pt.y < grid.top) SetFocus(desk.search);
+            return 0;
+        }
+        case WM_CHAR:
+            if (wp >= 32) {
+                SetFocus(desk.search);
+                SendMessage(desk.search, msg, wp, lp);
+            }
+            return 0;
+    }
+    return DefWindowProc(hwnd, msg, wp, lp);
+}
+
+bool pickerKey(const MSG &msg) {
+    bool editing = msg.hwnd == desk.search;
+    if (editing) {
+        HIMC imc = ImmGetContext(desk.search);
+        if (imc) {
+            LONG length = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
+            ImmReleaseContext(desk.search, imc);
+            if (length > 0) return false;
+        }
+    }
+    Grid g;
+    switch (msg.wParam) {
+        case VK_TAB: SetFocus(editing ? desk.picker : desk.search); break;
+        case VK_RETURN: choose(); break;
+        case VK_ESCAPE:
+            SetWindowText(desk.search, L"");
+            SetFocus(desk.search);
+            desk.enqueue({0, 0, kDismiss});
+            break;
+        case VK_F5: desk.enqueue({0, 0, kRefresh}); break;
+        case VK_UP: case VK_DOWN:
+            if (editing) SetFocus(desk.picker);
+            else if (msg.wParam == VK_UP && desk.selected < g.columns &&
+                     (desk.selected < g.windows || !g.windows)) SetFocus(desk.search);
+            else g.select(g.vertical(msg.wParam == VK_DOWN ? 1 : -1));
+            break;
+        default:
+            if (editing) return false;
+            switch (msg.wParam) {
+                case VK_LEFT: g.select(desk.selected - 1); break;
+                case VK_RIGHT: g.select(desk.selected + 1); break;
+                case VK_HOME: g.select(0); break;
+                case VK_END: g.select(g.count - 1); break;
+                case VK_PRIOR: case VK_NEXT:
+                    g.select(desk.selected + (msg.wParam == VK_NEXT ? 1 : -1) *
+                        g.columns * std::max(1, (g.bottom - g.top) / g.height));
+                    break;
+                default: return false;
+            }
+    }
+    return true;
+}
+
 LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         auto view = static_cast<Surface *>(reinterpret_cast<CREATESTRUCT *>(lp)->lpCreateParams);
@@ -285,43 +585,8 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (view) view->hwnd = hwnd;
     }
     auto view = reinterpret_cast<Surface *>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
-    if (!view) {
-        if (msg == WM_CLOSE) {
-            ShowWindow(hwnd, SW_HIDE);
-            desk.enqueue({0, 0, kDismiss});
-            return 0;
-        }
-        if (msg == WM_DPICHANGED && desk.list) {
-            scalePicker(HIWORD(wp));
-            auto r = reinterpret_cast<RECT *>(lp);
-            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
-                         SWP_NOACTIVATE | SWP_NOZORDER);
-            return 0;
-        }
-        if (msg == WM_SIZE && desk.list) {
-            int height = desk.dip(30);
-            MoveWindow(desk.search, 0, 0, LOWORD(lp), height, TRUE);
-            MoveWindow(desk.list, 0, height, LOWORD(lp), std::max(0, HIWORD(lp) - height), TRUE);
-            return 0;
-        }
-        if (msg == WM_MEASUREITEM) {
-            reinterpret_cast<MEASUREITEMSTRUCT *>(lp)->itemHeight = desk.dip(34);
-            return TRUE;
-        }
-        if (msg == WM_DRAWITEM) {
-            drawChoice(*reinterpret_cast<DRAWITEMSTRUCT *>(lp));
-            return TRUE;
-        }
-        if (msg == WM_COMMAND && (HWND)lp == desk.search && HIWORD(wp) == EN_CHANGE && desk.list) {
-            filterChoices();
-            return 0;
-        }
-        if (msg == WM_COMMAND && (HWND)lp == desk.list && HIWORD(wp) == LBN_DBLCLK) {
-            choose();
-            return 0;
-        }
-        return DefWindowProc(hwnd, msg, wp, lp);
-    }
+    if (!view) return hwnd == desk.picker ? pickerMessage(hwnd, msg, wp, lp)
+                                          : DefWindowProc(hwnd, msg, wp, lp);
     Input e{view->stream, view->id};
     switch (msg) {
         case WM_SYSCOMMAND:
@@ -571,12 +836,14 @@ extern "C" void ra_win_geometry(uint32_t stream, uint32_t width, uint32_t height
 }
 
 extern "C" bool ra_win_begin(const wchar_t *search, const wchar_t *window,
-                             const wchar_t *running, const wchar_t *installed) {
+                             const wchar_t *running, const wchar_t *installed, bool standalone) {
     // Only this native window thread changes its DPI context. Flutter owns the process default.
     using SetContext = DPI_AWARENESS_CONTEXT (WINAPI *)(DPI_AWARENESS_CONTEXT);
     auto setContext = reinterpret_cast<SetContext>(
         GetProcAddress(GetModuleHandle(L"user32"), "SetThreadDpiAwarenessContext"));
     if (setContext) setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    desk.standalone = standalone;
+    desk.searchLabel = search;
     desk.windowLabel = window;
     desk.runningLabel = running;
     desk.installedLabel = installed;
@@ -586,48 +853,77 @@ extern "C" bool ra_win_begin(const wchar_t *search, const wchar_t *window,
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     if (!RegisterClass(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    // Projection windows must keep receiving two separate mouse-down events.
+    wc.style = CS_DBLCLKS;
+    wc.lpszClassName = L"RustDesk.RemoteApp.Picker.1";
+    if (!RegisterClass(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &desk.factory))) return false;
-    desk.picker = CreateWindow(kClass, L"RustDesk RemoteApp", WS_OVERLAPPEDWINDOW,
+    desk.picker = CreateWindow(wc.lpszClassName, L"RustDesk RemoteApp", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
         CW_USEDEFAULT, CW_USEDEFAULT, 620, 360, nullptr, nullptr, wc.hInstance, nullptr);
     if (!desk.picker) return false;
-    desk.search = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE |
+    desk.search = CreateWindowEx(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE |
         ES_AUTOHSCROLL, 0, 0, 600, 30, desk.picker, nullptr, wc.hInstance, nullptr);
-    desk.list = CreateWindowEx(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE |
-        WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-        0, 30, 600, 280, desk.picker, nullptr, wc.hInstance, nullptr);
-    if (!desk.search || !desk.list) return false;
+    if (!desk.search) return false;
     SendMessage(desk.search, EM_SETLIMITTEXT, 256, 0);
-    SendMessage(desk.search, EM_SETCUEBANNER, TRUE, (LPARAM)search);
+    if (!SendMessage(desk.search, EM_SETCUEBANNER, TRUE, (LPARAM)search)) {
+        desk.editProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtr(desk.search, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(searchWithHint)));
+    }
     scalePicker(windowDpi(desk.picker));
-    SetWindowPos(desk.picker, nullptr, 0, 0, desk.dip(620), desk.dip(360),
-                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfo(MonitorFromWindow(desk.picker, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        auto area = monitor.rcWork;
+        int w = std::min<int>(desk.dip(790), area.right - area.left);
+        int h = std::min<int>(desk.dip(640), area.bottom - area.top);
+        SetWindowPos(desk.picker, nullptr, (area.left + area.right - w) / 2,
+                     (area.top + area.bottom - h) / 2, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
     return true;
 }
 
 extern "C" void ra_win_notice(const wchar_t *title) {
-    SetWindowText(desk.picker, title);
+    desk.notice = title;
+    InvalidateRect(desk.picker, nullptr, FALSE);
+}
+
+extern "C" void ra_win_show() {
+    ShowWindow(desk.picker, IsIconic(desk.picker) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(desk.picker);
+    SetFocus(desk.search);
 }
 
 extern "C" void ra_win_catalog(const wchar_t *title) {
     desk.names.clear();
     desk.choices.clear();
-    ListBox_ResetContent(desk.list);
+    desk.filtered.clear();
     SetWindowText(desk.search, L"");
     ra_win_notice(title);
-    ShowWindow(desk.picker, SW_SHOWNORMAL);
-    SetForegroundWindow(desk.picker);
-    SetFocus(desk.search);
+    ra_win_show();
 }
 
-extern "C" void ra_win_item(uint32_t id, const wchar_t *label, bool autoOpen) {
-    desk.names[id] = label;
-    if (autoOpen) desk.enqueue({0, 0, kOpen, id});
-    else desk.choices.push_back({label, id});
+extern "C" void ra_win_auto(uint32_t id, const wchar_t *title) {
+    desk.names[id] = title;
+    desk.enqueue({0, 0, kOpen, id});
 }
 
-extern "C" void ra_win_app(uint64_t token, const wchar_t *label, bool running, const uint8_t *icon) {
-    Choice choice{label, 0, token, running};
-    if (icon) choice.icon.assign(icon, icon + 24 * 24 * 4);
+extern "C" void ra_win_choice(uint32_t id, uint64_t token, const wchar_t *name, const wchar_t *title,
+                              const uint8_t *icon, uint32_t side, bool running) {
+    Choice choice;
+    choice.name = name;
+    choice.title = title;
+    choice.window = id;
+    choice.token = token;
+    if (id) {
+        desk.names[id] = title;
+        auto prefix = choice.name + L" \u2014 ";
+        choice.detail = choice.title.compare(0, prefix.size(), prefix) == 0 ?
+            choice.title.substr(prefix.size()) : choice.title;
+        if (choice.detail == choice.name) choice.detail.clear();
+    } else if (running) choice.detail = desk.runningLabel;
+    if (icon && (side == 24 || side == 48)) {
+        choice.side = (int)side;
+        choice.icon.assign(icon, icon + side * side * 4);
+    }
     desk.choices.push_back(std::move(choice));
 }
 
@@ -718,25 +1014,9 @@ extern "C" void ra_win_close(uint32_t stream, uint32_t surface) {
 extern "C" bool ra_win_poll(Input *input) {
     MSG msg;
     for (int n = 0; n < 64 && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE); ++n) {
-        if ((msg.hwnd == desk.picker || msg.hwnd == desk.list || msg.hwnd == desk.search)
-            && msg.message == WM_KEYDOWN) {
-            if (msg.wParam == VK_TAB || (msg.hwnd == desk.search && msg.wParam == VK_DOWN)) {
-                SetFocus(msg.hwnd == desk.list ? desk.search : desk.list);
-                continue;
-            }
-            if (msg.wParam == VK_F5) {
-                desk.enqueue({0, 0, kRefresh});
-                continue;
-            }
-            if (msg.wParam == VK_RETURN) {
-                choose();
-                continue;
-            }
-            if (msg.wParam == VK_ESCAPE) {
-                SendMessage(desk.picker, WM_CLOSE, 0, 0);
-                continue;
-            }
-        }
+        if (msg.hwnd == desk.search && msg.message == WM_MOUSEWHEEL) msg.hwnd = desk.picker;
+        if ((msg.hwnd == desk.picker || msg.hwnd == desk.search) &&
+            msg.message == WM_KEYDOWN && pickerKey(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
@@ -755,6 +1035,7 @@ extern "C" bool ra_win_poll(Input *input) {
 extern "C" void ra_win_end() {
     while (!desk.views.empty()) ra_win_close(desk.views.begin()->first.first, 0);
     if (desk.picker) DestroyWindow(desk.picker);
-    if (desk.font) DeleteObject(desk.font);
+    for (auto font : {desk.font, desk.small, desk.heading, desk.searchFont, desk.symbol})
+        if (font) DeleteObject(font);
     if (desk.factory) desk.factory->Release();
 }

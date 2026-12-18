@@ -1009,6 +1009,9 @@ message PortForwardChannel {
 message AppWindow {
   uint32 id = 1;
   string title = 2;
+  fixed64 app_token = 3; // Same catalog as InstalledApp. Zero for unlisted apps.
+  string app_name = 4;
+  bytes grid_icon = 5; // Same format as InstalledApp.grid_icon, only if absent from apps.
 }
 
 message InstalledApp {
@@ -1016,6 +1019,7 @@ message InstalledApp {
   string name = 2;
   bool running = 3;
   bytes icon_bgra = 4; // Optional 24x24 premultiplied BGRA.
+  bytes grid_icon = 5; // Grid catalogs use zstd-compressed 48x48 premultiplied BGRA instead.
 }
 
 message AppCatalog {
@@ -1069,6 +1073,7 @@ message RemoteApp {
   SupportedDecoding decoding = 21; // List, only decoders usable with this renderer.
   bool local_pacing = 22; // The native sender signals fetch on dequeue.
   bool include_audio = 25; // List, opt in only for application-only connections.
+  bool grid_catalog = 26; // List requests window ownership and larger icons.
   oneof union {
     bool list = 10;
     AppCatalog catalog = 11;

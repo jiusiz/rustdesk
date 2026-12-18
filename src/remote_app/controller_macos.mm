@@ -70,13 +70,67 @@ static id image(const void *data, size_t w, size_t h) {
     return CFBridgingRelease(bitmap);
 }
 @interface RDChoice : NSObject
-@property NSString *name;
+@property NSString *name, *title;
 @property uint32_t windowID;
 @property uint64_t token;
 @property NSImage *icon;
 @property BOOL running;
 @end
 @implementation RDChoice
+@end
+
+@interface RDGridHeader : NSView <NSCollectionViewElement>
+@property NSTextField *label;
+@end
+@implementation RDGridHeader
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _label = [NSTextField labelWithString:@""];
+        _label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        _label.textColor = NSColor.secondaryLabelColor;
+        [self addSubview:_label];
+    }
+    return self;
+}
+- (void)layout {
+    [super layout];
+    self.label.frame = NSInsetRect(self.bounds, 12, 6);
+}
+@end
+
+@interface RDGridItem : NSCollectionViewItem
+@property NSTextField *detail;
+@end
+@implementation RDGridItem
+- (void)loadView {
+    self.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 114, 100)];
+    self.view.wantsLayer = YES;
+    self.view.layer.cornerRadius = 12;
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(33, 45, 48, 48)];
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [self.view addSubview:icon];
+    self.imageView = icon;
+    NSTextField *name = [NSTextField labelWithString:@""];
+    name.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    name.frame = NSMakeRect(4, 24, 106, 17);
+    [self.view addSubview:name];
+    self.textField = name;
+    self.detail = [NSTextField labelWithString:@""];
+    self.detail.font = [NSFont systemFontOfSize:11];
+    self.detail.textColor = NSColor.secondaryLabelColor;
+    self.detail.frame = NSMakeRect(4, 7, 106, 16);
+    [self.view addSubview:self.detail];
+    for (NSTextField *field in @[ name, self.detail ]) {
+        field.alignment = NSTextAlignmentCenter;
+        field.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    }
+}
+- (void)setSelected:(BOOL)selected {
+    [super setSelected:selected];
+    self.view.layer.backgroundColor = selected ? [NSColor.controlAccentColor colorWithAlphaComponent:0.16].CGColor : nullptr;
+    self.view.layer.borderWidth = selected ? 1 : 0;
+    self.view.layer.borderColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.55].CGColor;
+}
 @end
 
 @class RDViewer;
@@ -93,14 +147,16 @@ static id image(const void *data, size_t w, size_t h) {
 - (void)syncModifiers:(NSEvent *)event;
 @end
 @interface RDViewer
-    : NSObject <NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate>
+    : NSObject <NSWindowDelegate, NSCollectionViewDelegate, NSCollectionViewDataSource, NSSearchFieldDelegate>
 @property RDInbox *events;
 @property id shortcutMonitor;
 @property NSWindow *picker;
 @property NSSearchField *search;
-@property NSTableView *table;
+@property NSCollectionView *grid;
+@property NSTextField *footer;
+@property BOOL standalone;
 @property NSMutableArray<RDChoice *> *choices;
-@property NSArray<RDChoice *> *filtered;
+@property NSArray<NSArray<RDChoice *> *> *sections;
 @property NSMutableDictionary<NSNumber *, NSString *> *titles;
 @property NSMutableDictionary<NSNumber *, NSWindow *> *views;
 @property NSArray<NSString *> *states;
@@ -317,66 +373,77 @@ static uint32_t modifiers(NSEvent *e) {
 @end
 
 @implementation RDViewer
-- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
-    return self.filtered.count;
+- (NSInteger)numberOfSectionsInCollectionView:(NSCollectionView *)grid {
+    return self.sections.count;
 }
-- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
-    NSTableCellView *cell = [tableView makeViewWithIdentifier:column.identifier owner:nil];
-    BOOL name = [column.identifier isEqual:@"name"];
-    if (!cell) {
-        cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, column.width, 34)];
-        cell.identifier = column.identifier;
-        CGFloat left = name ? 36 : 0;
-        NSTextField *field = [NSTextField labelWithString:@""];
-        field.frame = NSMakeRect(left, 7, column.width - left, 20);
-        field.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        field.autoresizingMask = NSViewWidthSizable;
-        [cell addSubview:field];
-        cell.textField = field;
-        if (name) {
-            NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(4, 5, 24, 24)];
-            [cell addSubview:icon];
-            cell.imageView = icon;
-        } else
-            field.textColor = NSColor.secondaryLabelColor;
-    }
-    RDChoice *c = self.filtered[row];
-    cell.textField.stringValue = name ? c.name : self.states[c.windowID ? 0 : c.running ? 1 : 2];
-    cell.imageView.image = c.icon ?: [NSImage imageNamed:NSImageNameMultipleDocuments];
+- (NSInteger)collectionView:(NSCollectionView *)grid numberOfItemsInSection:(NSInteger)section {
+    return self.sections[section].count;
+}
+- (NSView *)collectionView:(NSCollectionView *)grid viewForSupplementaryElementOfKind:(NSString *)kind
+                atIndexPath:(NSIndexPath *)path {
+    RDGridHeader *header = (RDGridHeader *)[grid makeSupplementaryViewOfKind:kind
+        withIdentifier:@"header" forIndexPath:path];
+    NSArray<RDChoice *> *group = self.sections[path.section];
+    header.label.stringValue = [NSString stringWithFormat:@"%@   %lu",
+        self.states[group.firstObject.windowID ? 0 : 2], (unsigned long)group.count];
+    return header;
+}
+- (NSCollectionViewItem *)collectionView:(NSCollectionView *)grid itemForRepresentedObjectAtIndexPath:(NSIndexPath *)path {
+    RDGridItem *cell = (RDGridItem *)[grid makeItemWithIdentifier:@"choice" forIndexPath:path];
+    RDChoice *c = self.sections[path.section][path.item];
+    cell.textField.stringValue = c.name;
+    NSString *prefix = [c.name stringByAppendingString:@" — "];
+    NSString *detail = [c.title hasPrefix:prefix] ? [c.title substringFromIndex:prefix.length] : c.title;
+    cell.detail.stringValue = c.windowID ? ([detail isEqual:c.name] ? @"" : detail)
+                                         : (c.running ? self.states[1] : @"");
+    cell.imageView.image = c.icon ?: [NSImage imageNamed:c.windowID ? NSImageNameMultipleDocuments : NSImageNameApplicationIcon];
+    cell.view.toolTip = c.windowID ? c.title : c.name;
+    [cell.view setAccessibilityLabel:cell.view.toolTip];
     return cell;
 }
 - (void)filter {
     NSString *query = self.search.stringValue;
-    self.filtered = [self.choices
-        filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(RDChoice *c, NSDictionary *) {
-            return !query.length || [c.name localizedCaseInsensitiveContainsString:query];
-        }]];
-    [self.table reloadData];
-    if (self.filtered.count)
-        [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    NSMutableArray *windows = [NSMutableArray array], *apps = [NSMutableArray array];
+    for (RDChoice *c in self.choices) {
+        if (query.length && ![c.name localizedCaseInsensitiveContainsString:query] &&
+            ![c.title localizedCaseInsensitiveContainsString:query]) continue;
+        [(c.windowID ? windows : apps) addObject:c];
+    }
+    NSMutableArray *groups = [NSMutableArray array];
+    if (windows.count) [groups addObject:windows];
+    if (apps.count) [groups addObject:apps];
+    self.sections = groups;
+    [self.grid reloadData];
+    [self.grid deselectAll:nil];
+    if (groups.count) {
+        NSIndexPath *first = [NSIndexPath indexPathForItem:0 inSection:0];
+        self.grid.selectionIndexPaths = [NSSet setWithObject:first];
+    }
+    [self.grid scrollPoint:NSZeroPoint];
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
     [self filter];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)command {
+    if (textView.hasMarkedText) return NO;
     if (command == @selector(insertNewline:))
         [self openChoice];
-    else if (command == @selector(cancelOperation:))
-        [self.picker performClose:nil];
-    else if (command == @selector(moveDown:) || command == @selector(moveUp:)) {
-        NSInteger n = self.table.selectedRow + (command == @selector(moveDown:) ? 1 : -1);
-        if (n >= 0 && n < (NSInteger)self.filtered.count) {
-            [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:n] byExtendingSelection:NO];
-            [self.table scrollRowToVisible:n];
-        }
-    } else
-        return NO;
+    else if (command == @selector(moveDown:) || command == @selector(moveUp:))
+        [self.picker makeFirstResponder:self.grid];
+    else return NO;
     return YES;
 }
+- (void)doubleClick:(NSClickGestureRecognizer *)gesture {
+    NSPoint p = [gesture locationInView:self.grid];
+    NSIndexPath *path = [self.grid indexPathForItemAtPoint:p];
+    if (!path) return;
+    self.grid.selectionIndexPaths = [NSSet setWithObject:path];
+    [self openChoice];
+}
 - (void)openChoice {
-    NSInteger row = self.table.selectedRow;
-    if (row < 0 || row >= (NSInteger)self.filtered.count) return;
-    RDChoice *c = self.filtered[row];
+    NSIndexPath *path = self.grid.selectionIndexPaths.anyObject;
+    if (!path || (NSUInteger)path.section >= self.sections.count || (NSUInteger)path.item >= self.sections[path.section].count) return;
+    RDChoice *c = self.sections[path.section][path.item];
     if (c.windowID)
         self.events->post({0, 0, 8, c.windowID});
     else
@@ -408,7 +475,7 @@ static uint32_t modifiers(NSEvent *e) {
 - (BOOL)windowShouldClose:(NSWindow *)window {
     if (window == self.picker) {
         [window orderOut:nil];
-        self.events->post({0, 0, 10});
+        self.events->post({0, 0, self.standalone ? 9 : 10});
     } else {
         RDCanvas *canvas = (RDCanvas *)window.contentView;
         self.events->post({canvas.stream, 0, 9});
@@ -479,10 +546,14 @@ static uint32_t modifiers(NSEvent *e) {
             return;
         }
         if (event.keyCode == 53) {
-            [self performClose:nil];
+            if (ui.search.stringValue.length) {
+                ui.search.stringValue = @"";
+                [ui filter];
+            }
+            ui.events->post({0, 0, 10});
             return;
         }
-        if (self.firstResponder == ui.table && event.keyCode == 36) {
+        if (self.firstResponder == ui.grid && (event.keyCode == 36 || event.keyCode == 76)) {
             [ui openChoice];
             return;
         }
@@ -492,13 +563,14 @@ static uint32_t modifiers(NSEvent *e) {
 @end
 
 extern "C" bool ra_win_begin(const unichar *search, const unichar *window, const unichar *running,
-                             const unichar *installed) {
+                             const unichar *installed, bool standalone) {
     RDInbox *queue = &inbox;
     __block void *retained = nullptr;
     onMain(^{
         if (!NSApp) return;
         RDViewer *ui = [RDViewer new];
         ui.events = queue;
+        ui.standalone = standalone;
         // AppKit can consume key-up before the window sees it for Command shortcuts.
         // RDCanvas releases only keys that it actually forwarded.
         __weak RDViewer *viewer = ui;
@@ -515,7 +587,7 @@ extern "C" bool ra_win_begin(const unichar *search, const unichar *window, const
         ui.views = [NSMutableDictionary dictionary];
         ui.states = @[ label(window), label(running), label(installed), label(search) ];
         ui.picker =
-            [[RDChooserWindow alloc] initWithContentRect:NSMakeRect(0, 0, 600, 416)
+            [[RDChooserWindow alloc] initWithContentRect:NSMakeRect(0, 0, 772, 520)
                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                          NSWindowStyleMaskResizable
                                                  backing:NSBackingStoreBuffered
@@ -523,30 +595,57 @@ extern "C" bool ra_win_begin(const unichar *search, const unichar *window, const
         ui.picker.releasedWhenClosed = NO;
         ui.picker.delegate = ui;
         ui.picker.contentMinSize = NSMakeSize(380, 230);
-        [ui.picker center];
-        ui.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(14, 373, 572, 28)];
+        ui.picker.title = @"RustDesk RemoteApp";
+        ui.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(18, 466, 692, 34)];
         ui.search.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+        ui.search.controlSize = NSControlSizeLarge;
+        ui.search.font = [NSFont systemFontOfSize:16];
         ui.search.placeholderString = label(search);
         ui.search.delegate = ui;
         [ui.picker.contentView addSubview:ui.search];
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 10, 580, 350)];
+        NSButton *refresh = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"arrow.clockwise"
+            accessibilityDescription:@"F5"] target:ui action:@selector(action:)];
+        refresh.tag = 11;
+        refresh.frame = NSMakeRect(718, 465, 36, 36);
+        refresh.bezelStyle = NSBezelStyleCircular;
+        refresh.toolTip = @"⌘R  /  F5";
+        refresh.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+        [ui.picker.contentView addSubview:refresh];
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 38, 752, 412)];
         scroll.hasVerticalScroller = YES;
+        scroll.drawsBackground = NO;
         scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        ui.table = [[NSTableView alloc] initWithFrame:scroll.bounds];
-        ui.table.headerView = nil;
-        ui.table.rowHeight = 34;
-        ui.table.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
-        for (NSString *name in @[ @"name", @"state" ]) {
-            NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:name];
-            col.width = ui.table.numberOfColumns ? 100 : 450;
-            [ui.table addTableColumn:col];
-        }
-        ui.table.delegate = ui;
-        ui.table.dataSource = ui;
-        ui.table.target = ui;
-        ui.table.doubleAction = @selector(openChoice);
-        scroll.documentView = ui.table;
+        NSCollectionViewFlowLayout *layout = [NSCollectionViewFlowLayout new];
+        layout.itemSize = NSMakeSize(114, 100);
+        layout.minimumInteritemSpacing = 6;
+        layout.minimumLineSpacing = 6;
+        layout.sectionInset = NSEdgeInsetsMake(4, 8, 12, 8);
+        layout.headerReferenceSize = NSMakeSize(1, 30);
+        ui.grid = [[NSCollectionView alloc] initWithFrame:scroll.bounds];
+        ui.grid.autoresizingMask = NSViewWidthSizable;
+        ui.grid.collectionViewLayout = layout;
+        ui.grid.backgroundColors = @[ NSColor.clearColor ];
+        ui.grid.selectable = YES;
+        ui.grid.allowsMultipleSelection = NO;
+        [ui.grid registerClass:RDGridItem.class forItemWithIdentifier:@"choice"];
+        [ui.grid registerClass:RDGridHeader.class forSupplementaryViewOfKind:NSCollectionElementKindSectionHeader
+               withIdentifier:@"header"];
+        ui.grid.delegate = ui;
+        ui.grid.dataSource = ui;
+        NSClickGestureRecognizer *click = [[NSClickGestureRecognizer alloc] initWithTarget:ui action:@selector(doubleClick:)];
+        click.numberOfClicksRequired = 2;
+        [ui.grid addGestureRecognizer:click];
+        scroll.documentView = ui.grid;
         [ui.picker.contentView addSubview:scroll];
+        ui.footer = [NSTextField labelWithString:@""];
+        ui.footer.frame = NSMakeRect(20, 11, 732, 18);
+        ui.footer.autoresizingMask = NSViewWidthSizable;
+        ui.footer.font = [NSFont systemFontOfSize:12];
+        ui.footer.textColor = NSColor.secondaryLabelColor;
+        [ui.picker.contentView addSubview:ui.footer];
+        CGFloat available = NSHeight(ui.picker.screen.visibleFrame) - NSHeight(ui.picker.frame);
+        if (available > 0) [ui.picker setContentSize:NSMakeSize(772, 520 + MIN(90, available))];
+        [ui.picker center];
         retained = (__bridge_retained void *)ui;
     });
     owner = retained;
@@ -573,7 +672,7 @@ extern "C" void ra_win_catalog(const unichar *title) {
         [ui.titles removeAllObjects];
         ui.search.stringValue = @"";
         [ui filter];
-        ui.picker.title = label(title);
+        ui.footer.stringValue = label(title);
         [ui.picker makeKeyAndOrderFront:nil];
         [ui.picker makeFirstResponder:ui.search];
     });
@@ -581,33 +680,37 @@ extern "C" void ra_win_catalog(const unichar *title) {
 extern "C" void ra_win_notice(const unichar *title) {
     VIEWER;
     onMain(^{
-        ui.picker.title = label(title);
+        ui.footer.stringValue = label(title);
     });
 }
-extern "C" void ra_win_item(uint32_t wid, const unichar *name, bool autoOpen) {
+extern "C" void ra_win_show() {
     VIEWER;
     onMain(^{
-        ui.titles[@(wid)] = label(name);
-        if (autoOpen) {
-            ui.events->post({0, 0, 8, wid});
-            return;
-        }
-        RDChoice *choice = [RDChoice new];
-        choice.name = ui.titles[@(wid)];
-        choice.windowID = wid;
-        [ui.choices addObject:choice];
+        [ui.picker makeKeyAndOrderFront:nil];
+        [ui.picker makeFirstResponder:ui.search];
     });
 }
-extern "C" void ra_win_app(uint64_t token, const unichar *name, bool running, const uint8_t *icon) {
+extern "C" void ra_win_auto(uint32_t wid, const unichar *title) {
+    VIEWER;
+    onMain(^{
+        ui.titles[@(wid)] = label(title);
+        ui.events->post({0, 0, 8, wid});
+    });
+}
+extern "C" void ra_win_choice(uint32_t wid, uint64_t token, const unichar *name, const unichar *title,
+                              const uint8_t *icon, uint32_t side, bool running) {
     VIEWER;
     onMain(^{
         RDChoice *choice = [RDChoice new];
         choice.name = label(name);
+        choice.title = label(title);
+        choice.windowID = wid;
+        if (wid) ui.titles[@(wid)] = choice.title;
         choice.token = token;
         choice.running = running;
-        if (icon)
-            choice.icon = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)image(icon, 24, 24)
-                                                      size:NSMakeSize(24, 24)];
+        if (icon && (side == 24 || side == 48))
+            choice.icon = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)image(icon, side, side)
+                                                      size:NSMakeSize(48, 48)];
         [ui.choices addObject:choice];
     });
 }

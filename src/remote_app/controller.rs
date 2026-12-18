@@ -6,7 +6,10 @@ use crate::{
 };
 use base::{
     config::keys,
-    message_proto::{app_input, AppInput, AudioFormat, KeyEvent, KeyboardMode, RemoteApp},
+    message_proto::{
+        app_input, AppCatalog, AppInput, AudioFormat, InstalledApp, KeyEvent, KeyboardMode,
+        RemoteApp,
+    },
 };
 use hbb_common::{
     log,
@@ -40,12 +43,22 @@ extern "C" {
         window: *const u16,
         running: *const u16,
         installed: *const u16,
+        standalone: bool,
     ) -> bool;
     fn ra_win_end();
     fn ra_win_poll(event: *mut Input) -> bool;
     fn ra_win_catalog(title: *const u16);
-    fn ra_win_item(id: u32, name: *const u16, auto_open: bool);
-    fn ra_win_app(token: u64, name: *const u16, running: bool, icon: *const u8);
+    fn ra_win_choice(
+        id: u32,
+        token: u64,
+        name: *const u16,
+        title: *const u16,
+        icon: *const u8,
+        side: u32,
+        running: bool,
+    );
+    fn ra_win_auto(id: u32, title: *const u16);
+    fn ra_win_show();
     fn ra_win_fill();
     fn ra_win_geometry(stream: u32, width: u32, height: u32, title: *const u16);
     fn ra_win_options(
@@ -85,18 +98,117 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn status(text: &str) {
-    unsafe { ra_win_catalog(wide(&format!("RustDesk RemoteApp | {text}")).as_ptr()) }
+    unsafe { ra_win_catalog(wide(text).as_ptr()) }
 }
 
 fn notice(text: &str) {
     let label = translate(text.chars().take(320).collect());
-    unsafe { ra_win_notice(wide(&format!("RustDesk RemoteApp | {label}")).as_ptr()) }
+    unsafe { ra_win_notice(wide(&label).as_ptr()) }
+}
+
+struct Choice<'a> {
+    window: u32,
+    token: u64,
+    name: &'a str,
+    title: &'a str,
+    legacy_icon: &'a [u8],
+    grid_icon: &'a [u8],
+    running: bool,
+}
+
+fn choices(catalog: &AppCatalog, include_apps: bool) -> Vec<Choice<'_>> {
+    let apps: Vec<&InstalledApp> = catalog
+        .apps
+        .iter()
+        .filter(|a| a.token != 0)
+        .take(512)
+        .collect();
+    let mut shown = HashSet::new();
+    let mut result = Vec::new();
+    for window in catalog.windows.iter().filter(|w| w.id != 0).take(256) {
+        // Older Mac peers send only "Application — Document".
+        let legacy = window
+            .title
+            .split_once(" — ")
+            .map_or(window.title.as_str(), |(name, _)| name);
+        let owner = apps.iter().copied().find(|a| {
+            if window.app_token != 0 {
+                a.token == window.app_token
+            } else {
+                window.app_name.is_empty() && a.running && a.name == legacy
+            }
+        });
+        if let Some(a) = owner {
+            shown.insert(a.token);
+        }
+        let name = if !window.app_name.is_empty() {
+            window.app_name.as_str()
+        } else {
+            owner.map_or(legacy, |a| a.name.as_str())
+        };
+        result.push(Choice {
+            window: window.id,
+            token: 0,
+            name,
+            title: &window.title,
+            legacy_icon: owner.map_or(&[], |a| a.icon_bgra.as_ref()),
+            grid_icon: owner.map_or(window.grid_icon.as_ref(), |a| a.grid_icon.as_ref()),
+            running: true,
+        });
+    }
+    if include_apps {
+        for a in apps.into_iter().filter(|a| !shown.contains(&a.token)) {
+            result.push(Choice {
+                window: 0,
+                token: a.token,
+                name: &a.name,
+                title: "",
+                legacy_icon: &a.icon_bgra,
+                grid_icon: &a.grid_icon,
+                running: a.running,
+            });
+        }
+    }
+    result
+}
+
+fn fill_picker(catalog: &AppCatalog, include_apps: bool) {
+    for item in choices(catalog, include_apps) {
+        let pixels = if item.grid_icon.is_empty() {
+            Vec::new()
+        } else {
+            zstd::bulk::decompress(item.grid_icon, 48 * 48 * 4).unwrap_or_else(|err| {
+                log::trace!("Cannot decode RemoteApp icon: {err}");
+                Vec::new()
+            })
+        };
+        let (icon, side) = if pixels.len() == 48 * 48 * 4 {
+            (pixels.as_ptr(), 48)
+        } else if item.legacy_icon.len() == 24 * 24 * 4 {
+            (item.legacy_icon.as_ptr(), 24)
+        } else {
+            (std::ptr::null(), 0)
+        };
+        unsafe {
+            ra_win_choice(
+                item.window,
+                item.token,
+                wide(item.name).as_ptr(),
+                wide(item.title).as_ptr(),
+                icon,
+                side,
+                item.running,
+            );
+        }
+    }
+    unsafe { ra_win_fill() };
 }
 
 fn list_request<T: InvokeUiSession>(session: &Session<T>) -> RemoteApp {
     let mut request = packet(0, Union::List(true));
     let lc = session.lc.read().unwrap();
     request.include_apps = lc.remote_app_only();
+    request.grid_catalog = request.include_apps;
     request.include_audio = request.include_apps && !lc.disable_audio.v;
     // Both native window renderers expect BGRA in system memory.
     request.decoding = Some(Decoder::supported_decodings(
@@ -148,6 +260,7 @@ impl Controller {
                         wide(&translate("Window".into())).as_ptr(),
                         wide(&translate("Running".into())).as_ptr(),
                         wide(&translate("Installed".into())).as_ptr(),
+                        standalone,
                     )
                 } {
                     if standalone {
@@ -349,6 +462,13 @@ fn run<T: InvokeUiSession>(
     let mut next = 0u32;
     let mut pending = None;
     let send = |app| tx.send(Data::Message(message(app))).is_ok();
+    let restore_picker = |windows: &HashMap<u32, Window>, pending: Option<u32>| {
+        if standalone && windows.is_empty() && pending.is_none() {
+            unsafe { ra_win_show() };
+            return send(list_request(session));
+        }
+        true
+    };
     'session: loop {
         if tx.is_closed() {
             break;
@@ -397,7 +517,7 @@ fn run<T: InvokeUiSession>(
                         continue;
                     }
                     if !unsafe { ra_win_open(next, event.x) } {
-                        status("Cannot open window");
+                        notice("Cannot open window");
                         continue;
                     }
                     windows.insert(
@@ -420,17 +540,17 @@ fn run<T: InvokeUiSession>(
                     windows.remove(&id);
                     unsafe { ra_win_close(id, 0) };
                     if !send(packet(id, Union::Closed(String::new())))
-                        || (standalone && windows.is_empty())
+                        || !restore_picker(&windows, pending)
                     {
                         break 'session;
                     }
                 }
-                10 if standalone && windows.is_empty() => break 'session,
                 10 => {
                     if let Some(request) = pending.take() {
                         if !send(packet(request, Union::Closed(String::new()))) {
                             break 'session;
                         }
+                        notice("Open an app or window  |  F5 refresh");
                     }
                 }
                 11 if pending.is_none() => {
@@ -498,7 +618,7 @@ fn run<T: InvokeUiSession>(
                     pending = None;
                     if let [w] = catalog.windows.as_slice() {
                         notice("Open an app or window  |  F5 refresh");
-                        unsafe { ra_win_item(w.id, wide(&w.title).as_ptr(), true) };
+                        unsafe { ra_win_auto(w.id, wide(&w.title).as_ptr()) };
                         continue;
                     }
                 }
@@ -511,22 +631,7 @@ fn run<T: InvokeUiSession>(
                 } else {
                     translate("Choose a window  |  F5 all apps".into())
                 });
-                for w in catalog.windows.iter().take(256) {
-                    unsafe { ra_win_item(w.id, wide(&w.title).as_ptr(), false) }
-                }
-                if standalone && !launched {
-                    for app in catalog.apps.iter().filter(|a| a.token != 0).take(512) {
-                        let icon = if app.icon_bgra.len() == 24 * 24 * 4 {
-                            app.icon_bgra.as_ptr()
-                        } else {
-                            std::ptr::null()
-                        };
-                        unsafe {
-                            ra_win_app(app.token, wide(&app.name).as_ptr(), app.running, icon)
-                        };
-                    }
-                }
-                unsafe { ra_win_fill() };
+                fill_picker(catalog, standalone && !launched);
             }
             Some(Union::Closed(reason)) if pending == Some(id) => {
                 pending = None;
@@ -543,14 +648,17 @@ fn run<T: InvokeUiSession>(
                     windows.remove(&id);
                     unsafe { ra_win_close(id, 0) }
                 }
-                if standalone && windows.is_empty() {
+                if standalone && id == 0 {
                     if !reason.is_empty() {
                         session.on_error(&reason.chars().take(320).collect::<String>());
                     }
                     break;
                 }
                 if !reason.is_empty() {
-                    status(reason);
+                    notice(reason);
+                }
+                if !restore_picker(&windows, pending) {
+                    break;
                 }
             }
             Some(Union::Audio(_)) if standalone && app.surface == 0 => {
@@ -623,12 +731,10 @@ fn run<T: InvokeUiSession>(
                     }
                     windows.remove(&id);
                     unsafe { ra_win_close(id, 0) }
-                    if standalone && windows.is_empty() {
-                        session.on_error("Cannot display window");
-                        break;
-                    }
-                    status("Cannot display window");
-                    if !send(packet(id, Union::Closed(String::new()))) {
+                    notice("Cannot display window");
+                    if !send(packet(id, Union::Closed(String::new())))
+                        || !restore_picker(&windows, pending)
+                    {
                         break;
                     }
                     continue;
@@ -657,6 +763,42 @@ fn run<T: InvokeUiSession>(
 mod tests {
     use super::*;
     use crate::flutter::FlutterHandler;
+
+    #[test]
+    fn picker_keeps_documents_and_lists_only_apps_without_windows_below_them() {
+        use base::message_proto::AppWindow;
+        let mut catalog = AppCatalog::new();
+        for (token, name) in [(1, "Alpha"), (2, "Editor"), (3, "Tools")] {
+            catalog.apps.push(InstalledApp {
+                token,
+                name: name.into(),
+                running: token != 1,
+                ..Default::default()
+            });
+        }
+        for (id, title) in [(41, "Document A"), (42, "Document B")] {
+            catalog.windows.push(AppWindow {
+                id,
+                title: title.into(),
+                app_token: 2,
+                ..Default::default()
+            });
+        }
+        let rows = choices(&catalog, true);
+        assert_eq!(
+            rows.iter()
+                .map(|c| (c.window, c.token, c.name))
+                .collect::<Vec<_>>(),
+            [
+                (41, 0, "Editor"),
+                (42, 0, "Editor"),
+                (0, 1, "Alpha"),
+                (0, 3, "Tools")
+            ]
+        );
+        assert_eq!(choices(&catalog, false).len(), 2);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_command_maps_to_windows_control_for_both_shortcuts_and_clicks() {

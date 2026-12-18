@@ -52,14 +52,14 @@ static RDInstalledApp *readApplication(NSURL *url) {
     return entry.fileID && entry.executableID ? entry : nil;
 }
 
-static NSData *applicationIcon(NSString *path) {
+static NSData *applicationIcon(NSString *path, int side) {
     NSImage *image = [NSWorkspace.sharedWorkspace iconForFile:path];
-    NSRect rect = NSMakeRect(0, 0, 24, 24);
+    NSRect rect = NSMakeRect(0, 0, side, side);
     CGImageRef icon = [image CGImageForProposedRect:&rect context:nil hints:nil];
     if (!icon) return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:24 * 24 * 4];
+    NSMutableData *data = [NSMutableData dataWithLength:side * side * 4];
     CGColorSpaceRef color = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(data.mutableBytes, 24, 24, 8, 24 * 4, color,
+    CGContextRef ctx = CGBitmapContextCreate(data.mutableBytes, side, side, 8, side * 4, color,
         (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(color);
     if (!ctx) return nil;
@@ -70,7 +70,7 @@ static NSData *applicationIcon(NSString *path) {
 
 using AppDirectory = NSDictionary<NSNumber *, RDInstalledApp *>;
 
-static AppDirectory *installedApplications() {
+static AppDirectory *installedApplications(int side) {
     if (!consoleUser()) return @{};
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableDictionary *apps = [NSMutableDictionary dictionary];
@@ -94,7 +94,7 @@ static AppDirectory *installedApplications() {
                 NSString *name = [fm displayNameAtPath:url.path];
                 entry.name = [name.pathExtension.lowercaseString isEqual:@"app"] ? name.stringByDeletingPathExtension : name;
                 if (!entry.name.length) continue;
-                entry.icon = applicationIcon(url.path);
+                entry.icon = applicationIcon(url.path, side);
                 entry.running = [running containsObject:url.path];
                 uint64_t token;
                 do { arc4random_buf(&token, sizeof(token)); } while (!token || apps[@(token)]);

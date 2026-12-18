@@ -25,14 +25,20 @@ use std::{
 
 type Handle = *mut c_void;
 type AddWindow = extern "C" fn(Handle, u32, *const c_char);
-type AddApp = extern "C" fn(Handle, u64, *const c_char, bool, *const u8);
+type AddApp = extern "C" fn(Handle, u64, *const c_char, bool, *const u8, usize);
 type Deliver = extern "C" fn(Handle, *const u8, usize, u32, u32, i32, i32, u32, u32);
 extern "C" {
     fn ra_available() -> bool;
     fn ra_create() -> Handle;
     fn ra_destroy(context: Handle);
     fn ra_list(context: Handle, add: AddWindow, out: Handle) -> i32;
-    fn ra_scan(context: Handle);
+    fn ra_scan(context: Handle, grid: bool);
+    fn ra_window_info(
+        context: Handle,
+        id: u32,
+        emit: extern "C" fn(Handle, u64, *const c_char, *const u8, usize),
+        out: Handle,
+    );
     fn ra_apps(context: Handle, add: AddApp, out: Handle) -> bool;
     #[cfg(target_os = "macos")]
     fn ra_launch(context: Handle, token: u64) -> bool;
@@ -106,12 +112,24 @@ impl Drop for Capture {
     }
 }
 
+fn grid_icon(icon: *const u8, len: usize) -> Vec<u8> {
+    if icon.is_null() || len != 48 * 48 * 4 {
+        return Vec::new();
+    }
+    let bgra = unsafe { std::slice::from_raw_parts(icon, len) };
+    zstd::bulk::compress(bgra, 1).unwrap_or_else(|err| {
+        log::trace!("Cannot compress RemoteApp icon: {err}");
+        Vec::new()
+    })
+}
+
 extern "C" fn add_app(
     out: Handle,
     token: u64,
     name: *const c_char,
     running: bool,
     icon: *const u8,
+    len: usize,
 ) {
     if name.is_null() {
         return;
@@ -127,12 +145,43 @@ extern "C" fn add_app(
         running,
         ..Default::default()
     };
-    if !icon.is_null() {
-        app.icon_bgra = unsafe { std::slice::from_raw_parts(icon, 24 * 24 * 4) }
+    if !icon.is_null() && len == 24 * 24 * 4 {
+        app.icon_bgra = unsafe { std::slice::from_raw_parts(icon, len) }
             .to_vec()
             .into();
+    } else {
+        app.grid_icon = grid_icon(icon, len).into();
     }
     catalog.apps.push(app);
+}
+
+fn describe_windows(ctx: Handle, catalog: &mut AppCatalog) {
+    extern "C" fn describe(
+        out: Handle,
+        token: u64,
+        name: *const c_char,
+        icon: *const u8,
+        len: usize,
+    ) {
+        let (window, windows_only) = unsafe { &mut *out.cast::<(&mut AppWindow, bool)>() };
+        window.app_token = token;
+        if !name.is_null() {
+            window.app_name = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .chars()
+                .take(256)
+                .collect();
+        }
+        // Full catalogs already contain the app icon. Launch replies only include windows.
+        if token == 0 || *windows_only {
+            window.grid_icon = grid_icon(icon, len).into();
+        }
+    }
+    for window in &mut catalog.windows {
+        let id = window.id;
+        let mut out = (window, catalog.apps.is_empty());
+        unsafe { ra_window_info(ctx, id, describe, std::ptr::addr_of_mut!(out).cast()) };
+    }
 }
 
 extern "C" fn geometry(out: Handle, w: u32, h: u32, title: *const c_char) {
@@ -201,6 +250,29 @@ extern "C" fn capture(
         frame
             .bgra
             .extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(y * stride), row) });
+    }
+}
+
+// A rectangular video codec discards alpha. Extend only the connected transparent
+// ends of corner rows, leaving the rest of the window and popup alpha untouched.
+#[cfg(any(target_os = "macos", test))]
+fn fill_window_corners(pixels: &mut [u8], width: usize, height: usize) {
+    let dx = (width / 2).min(64);
+    let dy = (height / 2).min(64);
+    for y in (0..dy).chain(height - dy..height) {
+        let row = &mut pixels[y * width * 4..(y + 1) * width * 4];
+        for right in [false, true] {
+            let at = |i| if right { (width - 1 - i) * 4 } else { i * 4 };
+            if row[at(0) + 3] == 255 {
+                continue;
+            }
+            if let Some(edge) = (1..dx).find(|&i| row[at(i) + 3] == 255) {
+                let src = at(edge);
+                for x in 0..edge {
+                    row.copy_within(src..src + 4, at(x));
+                }
+            }
+        }
     }
 }
 
@@ -518,6 +590,12 @@ impl Window {
             // video_ack_required flag does not govern native application windows.
             frame.app.local_pacing = true;
             if surface == 0 {
+                #[cfg(target_os = "macos")]
+                fill_window_corners(
+                    &mut frame.bgra,
+                    frame.app.width as usize,
+                    frame.app.height as usize,
+                );
                 frame.app.serial = *serial;
                 self.last = Instant::now();
                 qos.update_display_data("app", 1);
@@ -671,9 +749,12 @@ impl Host {
     }
 }
 
-fn list_windows(ctx: Handle, tx: &Sender, mut catalog: AppCatalog) {
+fn list_windows(ctx: Handle, tx: &Sender, mut catalog: AppCatalog, grid: bool) {
     let rc = unsafe { ra_list(ctx, add_window, (&mut catalog as *mut AppCatalog).cast()) };
     let result = if rc == 0 {
+        if grid {
+            describe_windows(ctx, &mut catalog);
+        }
         Union::Catalog(catalog)
     } else {
         Union::Closed("Cannot list remote windows".into())
@@ -709,6 +790,7 @@ fn run(
     let mut windows = HashMap::<u32, Window>::new();
     let mut last_list = None::<Instant>;
     let mut scanning = false;
+    let mut grid = false;
     let mut launching = None::<(u32, Instant)>;
     let mut last_launch = None::<Instant>;
     let mut poll_at = Instant::now();
@@ -737,12 +819,13 @@ fn run(
                         }
                         last_list = Some(Instant::now());
                         audio_requested = app.include_audio;
+                        grid = app.include_apps && app.grid_catalog;
                         settings = VideoSettings::for_peer(app.decoding.into_option());
                         if app.include_apps {
                             scanning = true;
-                            unsafe { ra_scan(ctx.0) };
+                            unsafe { ra_scan(ctx.0, grid) };
                         } else {
-                            list_windows(ctx.0, &tx, AppCatalog::new());
+                            list_windows(ctx.0, &tx, AppCatalog::new(), false);
                         }
                     }
                     Some(Union::Launch(token)) if id != 0 && !windows.contains_key(&id) => {
@@ -877,7 +960,7 @@ fn run(
             let mut catalog = AppCatalog::new();
             if unsafe { ra_apps(ctx.0, add_app, (&mut catalog as *mut AppCatalog).cast()) } {
                 scanning = false;
-                list_windows(ctx.0, &tx, catalog);
+                list_windows(ctx.0, &tx, catalog, grid);
             }
         }
         if windows.is_empty() && launching.is_none() {
@@ -893,7 +976,12 @@ fn run(
                     ra_match(ctx.0, add_window, (&mut catalog as *mut AppCatalog).cast())
                 };
                 let result = match rc {
-                    1 => Some(Union::Catalog(catalog)),
+                    1 => {
+                        if grid && catalog.windows.len() > 1 {
+                            describe_windows(ctx.0, &mut catalog);
+                        }
+                        Some(Union::Catalog(catalog))
+                    }
                     0 if started.elapsed() < Duration::from_secs(60) => None,
                     0 => Some(Union::Closed(
                         "No shareable window appeared. Press F5 to refresh".into(),
@@ -943,6 +1031,19 @@ mod tests {
     use base::message_proto::{supported_decoding::PreferCodec, Chroma, CodecAbility, Message};
     use hbb_common::protobuf::Message as _;
     use scrap::{codec::Decoder, CodecFormat, ImageFormat, ImageRgb};
+
+    #[test]
+    fn video_corners_match_the_nearest_window_color() {
+        let mut frame = [
+            0, 0, 0, 0, 10, 20, 30, 255, 90, 70, 50, 255, 45, 35, 25, 128,
+        ]
+        .repeat(2);
+        fill_window_corners(&mut frame, 4, 2);
+        assert_eq!(
+            frame,
+            [10, 20, 30, 255, 10, 20, 30, 255, 90, 70, 50, 255, 90, 70, 50, 255].repeat(2)
+        );
+    }
 
     #[test]
     fn installed_apps_launch_and_app_audio_require_an_app_only_login() {
