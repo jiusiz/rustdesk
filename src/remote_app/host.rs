@@ -232,24 +232,37 @@ extern "C" fn capture(
     dx: u32,
     dy: u32,
 ) {
-    let Some(n) = pixels(w, h) else { return };
+    // The CVPixelBuffer is locked only for this synchronous callback.
+    let frame = unsafe { &mut *out.cast::<Frame>() };
+    let (width, height) = if cfg!(target_os = "macos") && frame.app.surface == 0 {
+        (w.saturating_add(w % 2), h.saturating_add(h % 2))
+    } else {
+        (w, h)
+    };
+    let Some(n) = pixels(width, height) else {
+        return;
+    };
     let row = w as usize * 4;
     if data.is_null() || stride < row || stride > 65536 {
         return;
     }
-    // The CVPixelBuffer is locked only for this synchronous callback.
-    let frame = unsafe { &mut *out.cast::<Frame>() };
-    frame.app.width = w;
-    frame.app.height = h;
+    frame.app.width = width;
+    frame.app.height = height;
     frame.app.left = left;
     frame.app.top = top;
     frame.app.extent_x = dx;
     frame.app.extent_y = dy;
     frame.bgra.reserve(n * 4);
     for y in 0..h as usize {
-        frame
-            .bgra
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(y * stride), row) });
+        let line = unsafe { std::slice::from_raw_parts(data.add(y * stride), row) };
+        frame.bgra.extend_from_slice(line);
+        if width != w {
+            frame.bgra.extend_from_slice(&line[row - 4..]);
+        }
+    }
+    if height != h {
+        let last = frame.bgra.len() - width as usize * 4;
+        frame.bgra.extend_from_within(last..);
     }
 }
 
@@ -578,6 +591,7 @@ impl Window {
                 continue;
             }
             let mut frame = Frame::default();
+            frame.app.surface = surface;
             match unsafe { ra_take(ctx, id, surface, capture, (&mut frame as *mut Frame).cast()) } {
                 0 => continue,
                 1 if !frame.bgra.is_empty() => {}
@@ -585,7 +599,6 @@ impl Window {
             }
             *serial += 1;
             frame.app.stream = id;
-            frame.app.surface = surface;
             // RemoteApp has its own transport queue. The desktop login's
             // video_ack_required flag does not govern native application windows.
             frame.app.local_pacing = true;
@@ -1031,6 +1044,27 @@ mod tests {
     use base::message_proto::{supported_decoding::PreferCodec, Chroma, CodecAbility, Message};
     use hbb_common::protobuf::Message as _;
     use scrap::{codec::Decoder, CodecFormat, ImageFormat, ImageRgb};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn odd_window_keeps_every_pixel_and_extends_only_the_last_column_and_row() {
+        let source = [1u32, 2, 3, 99, 4, 5, 6, 99, 7, 8, 9, 99];
+        let mut frame = Frame::default();
+        capture(
+            (&mut frame as *mut Frame).cast(),
+            source.as_ptr().cast(),
+            16,
+            3,
+            3,
+            0,
+            0,
+            1000,
+            1000,
+        );
+        assert_eq!((frame.app.width, frame.app.height), (4, 4));
+        let expected = [1u32, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 7, 8, 9, 9];
+        assert_eq!(frame.bgra, expected.map(u32::to_ne_bytes).concat());
+    }
 
     #[test]
     fn video_corners_match_the_nearest_window_color() {

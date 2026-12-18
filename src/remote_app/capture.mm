@@ -15,10 +15,20 @@ static SCStreamConfiguration *configuration(SCContentFilter *filter, CGRect rect
     CGFloat scale = MAX(1, filter.pointPixelScale);
     CGFloat w = rect.size.width, h = rect.size.height;
     if (w < 1 || h < 1 || w > 16384 || h > 16384) return nil;
-    scale = MIN(scale, MIN(8192 / MAX(w, h), sqrt((popup ? 2097152. : 9437184.) / (w * h))));
     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-    cfg.width = MAX(2, 2 * (int)(w * scale / 2));
-    cfg.height = MAX(2, 2 * (int)(h * scale / 2));
+    const auto width = lround(w * scale), height = lround(h * scale);
+    const double limit = popup ? 2097152. : 9437184.;
+    // Even a one-pixel reduction makes ScreenCaptureKit resample the whole window.
+    // Reserve room for the encoder's edge padding, but capture the native pixels.
+    if (!popup && width <= 8192 && height <= 8192 &&
+        (width + width % 2) * (height + height % 2) <= limit) {
+        cfg.width = width;
+        cfg.height = height;
+    } else {
+        scale = MIN(scale, MIN(8192 / MAX(w, h), sqrt(limit / (w * h))));
+        cfg.width = MAX(2, 2 * (int)(w * scale / 2));
+        cfg.height = MAX(2, 2 * (int)(h * scale / 2));
+    }
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.showsCursor = NO;
     if (audio) {

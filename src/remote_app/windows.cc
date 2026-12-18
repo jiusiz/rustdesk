@@ -53,12 +53,20 @@ struct Surface {
         resetTarget();
         if (hwnd) DestroyWindow(hwnd);
     }
+    SIZE contentSize() const {
+        // At 1x the Mac pads odd dimensions for video. Retina pixels and
+        // resolution-limited frames need their actual decoded dimensions.
+        if (!id && width == pointsW + pointsW % 2 && height == pointsH + pointsH % 2)
+            return {pointsW, pointsH};
+        return {width, height};
+    }
     RECT viewport() const {
         RECT r{};
         GetClientRect(hwnd, &r);
         if (id || !width || !height || !r.right || !r.bottom) return r;
-        int w = std::min<int>(r.right, MulDiv(r.bottom, width, height));
-        int h = std::min<int>(r.bottom, MulDiv(r.right, height, width));
+        auto size = contentSize();
+        int w = std::min<int>(r.right, MulDiv(r.bottom, size.cx, size.cy));
+        int h = std::min<int>(r.bottom, MulDiv(r.right, size.cy, size.cx));
         int x = (r.right - w) / 2, y = (r.bottom - h) / 2;
         return {x, y, x + w, y + h};
     }
@@ -121,10 +129,12 @@ RECT popup_rect(const Surface &view) {
 bool paint(Surface &view) {
     if (!view.target || !view.bitmap) return false;
     auto r = view.viewport();
+    auto size = view.contentSize();
     view.target->BeginDraw();
     view.target->Clear(D2D1::ColorF(D2D1::ColorF::Black));
     view.target->DrawBitmap(view.bitmap, D2D1::RectF((float)r.left, (float)r.top,
-        (float)r.right, (float)r.bottom), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        (float)r.right, (float)r.bottom), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        D2D1::RectF(0, 0, (float)size.cx, (float)size.cy));
     auto result = view.target->EndDraw();
     if (result == D2DERR_RECREATE_TARGET) {
         view.resetTarget();
