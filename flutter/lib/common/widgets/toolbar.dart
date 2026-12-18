@@ -718,6 +718,19 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
             showConfirmSwitchSidesDialog(sessionId, id, ffi.dialogManager),
         actionId: kShortcutActionSwitchSides));
   }
+  if (!isWeb &&
+      isDefaultConn &&
+      ffiModel.keyboard &&
+      !ffiModel.viewOnly &&
+      ((isWindows && pi.platform == kPeerPlatformMacOS) ||
+          (isMacOS && pi.platform == kPeerPlatformWindows)) &&
+      pi.platformAdditions['remote_app'] == '1') {
+    v.add(TTextMenu(
+      child: Text(translate('Apps')),
+      onPressed: () =>
+          bind.sessionToggleOption(sessionId: sessionId, value: 'remote_app'),
+    ));
+  }
   // refresh
   if (pi.version.isNotEmpty) {
     v.add(TTextMenu(

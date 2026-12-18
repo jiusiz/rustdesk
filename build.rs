@@ -2,6 +2,26 @@
 fn build_windows() {
     let file = "src/platform/windows.cc";
     let file2 = "src/platform/windows_delete_test_cert.cc";
+    if cfg!(feature = "flutter") {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file("src/remote_app/windows.cc")
+            .file("src/remote_app/capture_windows.cc")
+            .compile("app_windows");
+        println!("cargo:rerun-if-changed=src/remote_app/windows.cc");
+        println!("cargo:rustc-link-lib=d2d1");
+        println!("cargo:rustc-link-lib=imm32");
+        println!("cargo:rerun-if-changed=src/remote_app/capture_windows.cc");
+        println!("cargo:rerun-if-changed=src/remote_app/windows_apps.h");
+        println!("cargo:rerun-if-changed=src/remote_app/windows_audio.h");
+        for lib in [
+            "d3d11", "dxgi", "dwmapi", "runtimeobject", "shell32", "ole32", "uuid", "bcrypt",
+            "userenv", "advapi32", "gdi32", "user32",
+        ] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
     let mut build = cc::Build::new();
     if !cfg!(feature = "flutter") {
         build.cpp(true).std("c++17").define("RUSTDESK_SCITER", None);
@@ -16,6 +36,26 @@ fn build_windows() {
 #[cfg(target_os = "macos")]
 fn build_mac() {
     let file = "src/platform/macos.mm";
+    if cfg!(feature = "flutter") {
+        cc::Build::new()
+            .cpp(true)
+            .flag("-std=c++17")
+            .flag("-fobjc-arc")
+            .file("src/remote_app/capture.mm")
+            .file("src/remote_app/controller_macos.mm")
+            .compile("app_capture");
+        println!("cargo:rerun-if-changed=src/remote_app/capture.mm");
+        println!("cargo:rerun-if-changed=src/remote_app/controller_macos.mm");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rerun-if-changed=src/remote_app/applications.h");
+        println!("cargo:rerun-if-changed=src/remote_app/audio_macos.h");
+        println!("cargo:rerun-if-changed=src/remote_app/process_audio_macos.h");
+        println!("cargo:rustc-link-lib=framework=CoreAudio");
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+        for framework in ["CoreMedia", "CoreVideo", "AppKit", "ApplicationServices"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     let mut b = cc::Build::new();
     if let Ok(os_version::OsVersion::MacOS(v)) = os_version::detect() {
         let v = v.version;

@@ -1,0 +1,1085 @@
+use super::{message, packet, pixels, Union, MAX_POPUPS, MAX_WINDOWS};
+use crate::server::{
+    audio_service::{AudioEncoder, AUDIO_DATA_SIZE_U8},
+    video_qos::VideoQoS,
+    video_service::ram_encoder_config,
+    Sender,
+};
+use base::message_proto::{
+    AppCatalog, AppGeometry, AppWindow, InstalledApp, LoginRequest, RemoteApp, SupportedDecoding,
+};
+use hbb_common::{anyhow::anyhow, log, tokio::time::Instant, ResultType};
+#[cfg(feature = "hwcodec")]
+use scrap::codec::{EncoderApi, EncoderCfg};
+use scrap::{codec::Encoder, CodecFormat, EncodeInput, PixelBuffer, Pixfmt};
+use std::{
+    collections::HashMap,
+    ffi::{c_char, c_void, CStr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+        Arc,
+    },
+    time::Duration,
+};
+
+type Handle = *mut c_void;
+type AddWindow = extern "C" fn(Handle, u32, *const c_char);
+type AddApp = extern "C" fn(Handle, u64, *const c_char, bool, *const u8);
+type Deliver = extern "C" fn(Handle, *const u8, usize, u32, u32, i32, i32, u32, u32);
+extern "C" {
+    fn ra_available() -> bool;
+    fn ra_create() -> Handle;
+    fn ra_destroy(context: Handle);
+    fn ra_list(context: Handle, add: AddWindow, out: Handle) -> i32;
+    fn ra_scan(context: Handle);
+    fn ra_apps(context: Handle, add: AddApp, out: Handle) -> bool;
+    #[cfg(target_os = "macos")]
+    fn ra_launch(context: Handle, token: u64) -> bool;
+    #[cfg(windows)]
+    #[link_name = "ra_launch"]
+    fn launch_from_catalog(
+        context: Handle,
+        token: u64,
+        start: extern "C" fn(*const u16, usize) -> bool,
+    ) -> bool;
+    fn ra_match(context: Handle, add: AddWindow, out: Handle) -> i32;
+    fn ra_cancel(context: Handle);
+    fn ra_open(context: Handle, stream: u32, window: u32) -> bool;
+    fn ra_close(context: Handle, stream: u32);
+    fn ra_refresh(context: Handle);
+    fn ra_popups(context: Handle, stream: u32, ids: *mut u32, capacity: i32) -> i32;
+    fn ra_take(context: Handle, stream: u32, surface: u32, deliver: Deliver, out: Handle) -> i32;
+    fn ra_audio_source(context: Handle, stream: u32) -> u32;
+    fn ra_audio(context: Handle, stream: u32, data: *mut f32, count: usize) -> bool;
+    fn ra_retry(context: Handle, stream: u32);
+    fn ra_geometry(
+        context: Handle,
+        stream: u32,
+        emit: extern "C" fn(Handle, u32, u32, *const c_char),
+        out: Handle,
+    );
+    fn ra_resize(context: Handle, stream: u32, w: u32, h: u32) -> bool;
+    fn ra_text(context: Handle, stream: u32, text: *const u16, n: usize) -> bool;
+    fn ra_input(
+        context: Handle,
+        stream: u32,
+        surface: u32,
+        kind: i32,
+        x: u32,
+        y: u32,
+        code: i32,
+        mods: u32,
+    ) -> bool;
+}
+
+#[cfg(windows)]
+unsafe fn ra_launch(context: Handle, token: u64) -> bool {
+    extern "C" fn start(path: *const u16, len: usize) -> bool {
+        use crate::platform::windows::{is_elevated, is_root, run_exe_in_cur_session};
+
+        // A service delegates to the logged-in user. An elevated portable
+        // process must never launch a Start menu entry with its own token.
+        if path.is_null()
+            || !(1..=255).contains(&len)
+            || (!is_root() && !matches!(is_elevated(None), Ok(false)))
+        {
+            return false;
+        }
+        let Ok(path) = String::from_utf16(unsafe { std::slice::from_raw_parts(path, len) }) else {
+            return false;
+        };
+        !path.contains(['"', '\0']) && run_exe_in_cur_session(&path, Vec::new(), true).is_ok()
+    }
+    launch_from_catalog(context, token, start)
+}
+
+pub fn available() -> bool {
+    unsafe { ra_available() }
+}
+
+struct Capture(Handle);
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        unsafe { ra_destroy(self.0) }
+    }
+}
+
+extern "C" fn add_app(
+    out: Handle,
+    token: u64,
+    name: *const c_char,
+    running: bool,
+    icon: *const u8,
+) {
+    if name.is_null() {
+        return;
+    }
+    let catalog = unsafe { &mut *out.cast::<AppCatalog>() };
+    let mut app = InstalledApp {
+        token,
+        name: unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .chars()
+            .take(256)
+            .collect(),
+        running,
+        ..Default::default()
+    };
+    if !icon.is_null() {
+        app.icon_bgra = unsafe { std::slice::from_raw_parts(icon, 24 * 24 * 4) }
+            .to_vec()
+            .into();
+    }
+    catalog.apps.push(app);
+}
+
+extern "C" fn geometry(out: Handle, w: u32, h: u32, title: *const c_char) {
+    let g = unsafe { &mut *out.cast::<AppGeometry>() };
+    g.width_points = w;
+    g.height_points = h;
+    if !title.is_null() {
+        g.title = unsafe { CStr::from_ptr(title) }
+            .to_string_lossy()
+            .chars()
+            .take(256)
+            .collect();
+    }
+}
+
+extern "C" fn add_window(out: Handle, id: u32, title: *const c_char) {
+    if title.is_null() {
+        return;
+    }
+    let catalog = unsafe { &mut *out.cast::<AppCatalog>() };
+    catalog.windows.push(AppWindow {
+        id,
+        title: unsafe { CStr::from_ptr(title) }
+            .to_string_lossy()
+            .chars()
+            .take(256)
+            .collect(),
+        ..Default::default()
+    });
+}
+
+#[derive(Default)]
+struct Frame {
+    app: RemoteApp,
+    bgra: Vec<u8>,
+    quality: f32,
+    fallback: bool,
+}
+
+extern "C" fn capture(
+    out: Handle,
+    data: *const u8,
+    stride: usize,
+    w: u32,
+    h: u32,
+    left: i32,
+    top: i32,
+    dx: u32,
+    dy: u32,
+) {
+    let Some(n) = pixels(w, h) else { return };
+    let row = w as usize * 4;
+    if data.is_null() || stride < row || stride > 65536 {
+        return;
+    }
+    // The CVPixelBuffer is locked only for this synchronous callback.
+    let frame = unsafe { &mut *out.cast::<Frame>() };
+    frame.app.width = w;
+    frame.app.height = h;
+    frame.app.left = left;
+    frame.app.top = top;
+    frame.app.extent_x = dx;
+    frame.app.extent_y = dy;
+    frame.bgra.reserve(n * 4);
+    for y in 0..h as usize {
+        frame
+            .bgra
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(y * stride), row) });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VideoSettings {
+    format: CodecFormat,
+    i444: bool,
+}
+
+impl VideoSettings {
+    fn for_peer(peer: Option<SupportedDecoding>) -> Self {
+        let (format, i444) = peer
+            .map(Encoder::negotiate_for_peer)
+            .unwrap_or((CodecFormat::VP9, false));
+        Self { format, i444 }
+    }
+}
+
+fn session_qos(login: &LoginRequest) -> VideoQoS {
+    // This QoS instance has exactly one subscriber. Never register a monitor.
+    let mut qos = VideoQoS::default();
+    qos.on_connection_open(0);
+    qos.new_display("app".into());
+    qos.set_support_changing_quality("app", true);
+    let options = &login.option;
+    let quality = options.image_quality.value();
+    if quality > 0 || options.custom_image_quality > 0 {
+        qos.user_image_quality(
+            0,
+            if quality > 0 {
+                quality
+            } else {
+                options.custom_image_quality
+            },
+        );
+    }
+    if options.custom_fps > 0 {
+        qos.user_custom_fps(0, options.custom_fps as _);
+    }
+    qos.update_display_data("app", 0);
+    qos
+}
+
+fn owns_audio_source(id: u32, sources: &[(u32, u32)]) -> bool {
+    sources.iter().any(|&(stream, pid)| {
+        stream == id && pid != 0 && !sources.iter().any(|&(other, p)| p == pid && other < id)
+    })
+}
+
+struct Video {
+    settings: VideoSettings,
+    encoder: Option<Encoder>,
+    yuv: Vec<u8>,
+    scratch: Vec<u8>,
+    previous: Vec<u8>,
+    repeats: u8,
+    quality: f32,
+}
+
+impl Video {
+    fn new(settings: VideoSettings) -> Self {
+        Self {
+            settings,
+            encoder: None,
+            yuv: Vec::new(),
+            scratch: Vec::new(),
+            previous: Vec::new(),
+            repeats: 0,
+            quality: 0.0,
+        }
+    }
+
+    fn fallback(&mut self) {
+        self.settings.format = CodecFormat::VP9;
+        self.settings.i444 = false;
+        self.encoder = None;
+    }
+
+    fn encode(&mut self, frame: &mut Frame, ms: i64) -> ResultType<bool> {
+        if frame.fallback {
+            self.fallback();
+        }
+        match self.try_encode(frame, ms) {
+            Err(e)
+                if !e.is::<scrap::VpxNoOutput>()
+                    && (self.settings.format != CodecFormat::VP9 || self.settings.i444) =>
+            {
+                log::trace!("RemoteApp encoder fallback: {e}");
+                self.fallback();
+                self.try_encode(frame, ms)
+            }
+            result => result,
+        }
+    }
+
+    fn try_encode(&mut self, frame: &mut Frame, ms: i64) -> ResultType<bool> {
+        let (w, h) = (frame.app.width as usize, frame.app.height as usize);
+        if !self.encoder.as_ref().is_some_and(|enc| {
+            let fmt = enc.yuvfmt();
+            fmt.w == w && fmt.h == h
+        }) {
+            let cfg = ram_encoder_config(self.settings.format, w, h, frame.quality, None);
+            self.encoder = Some(match cfg {
+                // Encoder::new resets the global desktop codec on hardware failure.
+                #[cfg(feature = "hwcodec")]
+                EncoderCfg::HWRAM(_) => Encoder {
+                    codec: Box::new(scrap::hwcodec::HwRamEncoder::new(cfg, false)?),
+                },
+                _ => Encoder::new(cfg, self.settings.i444)?,
+            });
+            self.quality = frame.quality;
+            self.previous.clear();
+        }
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| anyhow!("Encoder unavailable"))?;
+        // Like scrap's Quartz capturer, suppress unchanged pixels. Retain the
+        // owned frame instead of copying it or pinning a WindowServer buffer.
+        let unchanged = frame.bgra == self.previous;
+        if unchanged {
+            // video_service also permits delayed encoders to drain a still image.
+            if encoder.latency_free() || self.repeats >= 10 {
+                return Ok(false);
+            }
+            self.repeats += 1;
+        } else {
+            self.repeats = 0;
+        }
+        if self.quality != frame.quality && encoder.support_changing_quality() {
+            encoder.set_quality(frame.quality)?;
+            self.quality = frame.quality;
+        }
+        if !unchanged {
+            self.previous.clear();
+            let captured = PixelBuffer::new(&frame.bgra, Pixfmt::BGRA, w, h);
+            scrap::convert::convert_to_yuv(
+                &captured,
+                encoder.yuvfmt(),
+                &mut self.yuv,
+                &mut self.scratch,
+            )?;
+        }
+        // Like video_service, feed a static image again while VideoToolbox warms up.
+        let mut timestamp = ms;
+        for retry in 0..3 {
+            match encoder.encode_to_message(EncodeInput::YUV(&self.yuv), timestamp) {
+                Ok(video) => {
+                    frame.app.set_video(video);
+                    self.previous = std::mem::take(&mut frame.bgra);
+                    return Ok(true);
+                }
+                Err(_) if !encoder.latency_free() && retry < 2 => {
+                    std::thread::sleep(Duration::from_millis(16));
+                    timestamp += 16;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(anyhow!("Encoder has no output"))
+    }
+}
+
+fn send(tx: &Sender, app: RemoteApp) {
+    if tx.send((Instant::now(), Arc::new(message(app)))).is_err() {
+        log::trace!("RemoteApp session ended");
+    }
+}
+
+struct Window {
+    frames: SyncSender<Frame>,
+    completed: mpsc::Receiver<(u64, bool)>,
+    queued: HashMap<u32, u64>,
+    popups: HashMap<u32, RemoteApp>,
+    last: Instant,
+    settings: VideoSettings,
+    audio: Option<AudioEncoder>,
+    audio_pending: bool,
+    fallback: bool,
+}
+
+impl Window {
+    fn new(tx: Sender, settings: VideoSettings) -> std::io::Result<Self> {
+        let (frames, rx) = mpsc::sync_channel::<Frame>(1);
+        let (done, completed) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("app-encoder".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let mut video = Video::new(settings);
+                while let Ok(mut frame) = rx.recv() {
+                    let skipped = match video.encode(&mut frame, start.elapsed().as_millis() as i64)
+                    {
+                        Ok(true) => {
+                            send(&tx, frame.app);
+                            continue;
+                        }
+                        Ok(false) => true,
+                        Err(error) => error.is::<scrap::VpxNoOutput>(),
+                    };
+                    if done.send((frame.app.serial, skipped)).is_err() || !skipped {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            frames,
+            completed,
+            queued: HashMap::new(),
+            popups: HashMap::new(),
+            last: Instant::now(),
+            settings,
+            audio: None,
+            audio_pending: false,
+            fallback: false,
+        })
+    }
+
+    fn poll_audio(&mut self, ctx: Handle, id: u32, tx: &Sender, enabled: bool) {
+        if !enabled {
+            if self.audio.take().is_some() {
+                unsafe { ra_audio(ctx, id, std::ptr::null_mut(), 0) };
+            }
+            return;
+        }
+        if self.audio_pending {
+            return;
+        }
+        if self.audio.is_none() {
+            self.audio = AudioEncoder::application()
+                .map_err(|e| log::trace!("Opus unavailable: {e}"))
+                .ok();
+        }
+        let Some(encoder) = self.audio.as_mut() else {
+            return;
+        };
+        let mut samples = [0f32; AUDIO_DATA_SIZE_U8 / 4];
+        if unsafe { ra_audio(ctx, id, samples.as_mut_ptr(), samples.len()) } {
+            match encoder.application_frame(&samples) {
+                Ok(Some(frame)) => {
+                    send(tx, packet(id, Union::Audio(frame)));
+                    self.audio_pending = true;
+                }
+                Ok(None) => {}
+                Err(e) => log::trace!("RemoteApp audio frame: {e}"),
+            }
+        }
+    }
+
+    fn fetched(&mut self, surface: u32, serial: u64) {
+        if self.queued.get(&surface) == Some(&serial) {
+            self.queued.remove(&surface);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        ctx: Handle,
+        id: u32,
+        tx: &Sender,
+        serial: &mut u64,
+        active: bool,
+        qos: &mut VideoQoS,
+    ) -> bool {
+        if let Ok((seq, skipped)) = self.completed.try_recv() {
+            if !skipped {
+                return false;
+            }
+            self.fetched(0, seq);
+        }
+        let mut g = AppGeometry::new();
+        unsafe { ra_geometry(ctx, id, geometry, (&mut g as *mut AppGeometry).cast()) };
+        if g.width_points > 0 && g.height_points > 0 {
+            send(tx, packet(id, Union::Geometry(g)));
+        }
+        let mut ids = [0; MAX_POPUPS];
+        let count = unsafe { ra_popups(ctx, id, ids.as_mut_ptr(), MAX_POPUPS as i32) };
+        if count < 0 {
+            return false;
+        }
+        let visible = &ids[..count as usize];
+        self.popups.retain(|&old, _| {
+            if !visible.contains(&old) {
+                self.queued.remove(&old);
+                let mut app = packet(id, Union::Removed(true));
+                app.surface = old;
+                send(tx, app);
+                return false;
+            }
+            true
+        });
+        // Coalesce samples before encoding, never discard an encoded reference frame.
+        for &surface in visible.iter().chain([0].iter()) {
+            if self.queued.contains_key(&surface) {
+                continue;
+            }
+            let interval = if active {
+                qos.spf().as_millis()
+            } else {
+                qos.spf().as_millis().max(80)
+            };
+            if surface == 0 && self.last.elapsed().as_millis() < interval {
+                continue;
+            }
+            let mut frame = Frame::default();
+            match unsafe { ra_take(ctx, id, surface, capture, (&mut frame as *mut Frame).cast()) } {
+                0 => continue,
+                1 if !frame.bgra.is_empty() => {}
+                _ => return false,
+            }
+            *serial += 1;
+            frame.app.stream = id;
+            frame.app.surface = surface;
+            // RemoteApp has its own transport queue. The desktop login's
+            // video_ack_required flag does not govern native application windows.
+            frame.app.local_pacing = true;
+            if surface == 0 {
+                frame.app.serial = *serial;
+                self.last = Instant::now();
+                qos.update_display_data("app", 1);
+                frame.quality = qos.ratio();
+                frame.fallback = std::mem::take(&mut self.fallback);
+                if self.frames.try_send(frame).is_err() {
+                    return false;
+                }
+            } else {
+                let Ok(bytes) = zstd::bulk::compress(&frame.bgra, 1) else {
+                    return false;
+                };
+                frame.app.set_overlay(bytes.into());
+                if self.popups.get(&surface) == Some(&frame.app) {
+                    continue;
+                }
+                // The compressed bytes are shared, independent of the delivery serial.
+                self.popups.insert(surface, frame.app.clone());
+                frame.app.serial = *serial;
+                send(tx, frame.app);
+            }
+            self.queued.insert(surface, *serial);
+        }
+        true
+    }
+}
+
+enum Feedback {
+    Fetched(u32, u32, u64),
+    Delay(u32),
+    Outstanding(u128),
+    AudioPermission(bool),
+    AudioFetched(u32),
+}
+
+pub struct Host {
+    feedback: mpsc::Sender<Feedback>,
+    commands: SyncSender<RemoteApp>,
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+    }
+}
+
+impl Host {
+    pub fn audio_permission(&self, enabled: bool) {
+        if self
+            .feedback
+            .send(Feedback::AudioPermission(enabled))
+            .is_err()
+        {
+            log::trace!("RemoteApp capture ended");
+        }
+    }
+
+    pub fn fetched(&self, app: &RemoteApp) {
+        if app.has_audio()
+            && self
+                .feedback
+                .send(Feedback::AudioFetched(app.stream))
+                .is_err()
+        {
+            log::trace!("RemoteApp audio ended");
+        }
+        if app.local_pacing
+            && app.serial != 0
+            && self
+                .feedback
+                .send(Feedback::Fetched(app.stream, app.surface, app.serial))
+                .is_err()
+        {
+            log::trace!("RemoteApp capture ended");
+        }
+    }
+
+    pub fn delay(&self, ms: u32) {
+        if self.feedback.send(Feedback::Delay(ms)).is_err() {
+            log::trace!("RemoteApp capture ended");
+        }
+    }
+
+    pub fn outstanding(&self, elapsed: u128) {
+        if elapsed > 2000 && self.feedback.send(Feedback::Outstanding(elapsed)).is_err() {
+            log::trace!("RemoteApp capture ended");
+        }
+    }
+
+    pub fn handle(slot: &mut Option<Self>, tx: &Sender, mut app: RemoteApp, login: &LoginRequest) {
+        if !login.remote_app_only() {
+            app.include_apps = false;
+            app.include_audio = false;
+            if app.has_launch() {
+                return;
+            }
+        }
+        if !matches!(
+            app.union.as_ref(),
+            Some(
+                Union::List(true)
+                    | Union::Launch(_)
+                    | Union::Open(_)
+                    | Union::Closed(_)
+                    | Union::Ack(false)
+                    | Union::Input(_)
+            )
+        ) {
+            return;
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|host| !host.running.load(Ordering::Acquire))
+        {
+            *slot = None;
+        }
+        if slot.is_none() {
+            if !app.list() || !available() {
+                return;
+            }
+            let (commands, rx) = mpsc::sync_channel(128);
+            let running = Arc::new(AtomicBool::new(true));
+            let alive = running.clone();
+            let sender = tx.clone();
+            let (feedback, events) = mpsc::channel();
+            let qos = session_qos(login);
+            if let Err(e) = std::thread::Builder::new()
+                .name("app-capture".into())
+                .spawn(move || {
+                    run(rx, sender, &alive, events, qos);
+                    alive.store(false, Ordering::Release);
+                })
+            {
+                log::trace!("RemoteApp worker: {e}");
+                send(tx, packet(0, Union::Closed("Capture unavailable".into())));
+                return;
+            }
+            *slot = Some(Self {
+                commands,
+                running,
+                feedback,
+            });
+        }
+        if let Some(host) = slot {
+            if host.commands.try_send(app).is_err() {
+                *slot = None;
+                send(tx, packet(0, Union::Closed("Capture interrupted".into())));
+            }
+        }
+    }
+}
+
+fn list_windows(ctx: Handle, tx: &Sender, mut catalog: AppCatalog) {
+    let rc = unsafe { ra_list(ctx, add_window, (&mut catalog as *mut AppCatalog).cast()) };
+    let result = if rc == 0 {
+        Union::Catalog(catalog)
+    } else {
+        Union::Closed("Cannot list remote windows".into())
+    };
+    send(tx, packet(0, result));
+}
+
+fn run(
+    rx: mpsc::Receiver<RemoteApp>,
+    tx: Sender,
+    alive: &AtomicBool,
+    feedback: mpsc::Receiver<Feedback>,
+    mut qos: VideoQoS,
+) {
+    let ctx = Capture(unsafe { ra_create() });
+    if ctx.0.is_null() {
+        send(
+            &tx,
+            packet(
+                0,
+                Union::Closed(
+                    if cfg!(windows) {
+                        "Windows Graphics Capture is unavailable"
+                    } else {
+                        "Grant Screen Recording and Accessibility to RustDesk on the Mac"
+                    }
+                    .into(),
+                ),
+            ),
+        );
+        return;
+    }
+    let mut windows = HashMap::<u32, Window>::new();
+    let mut last_list = None::<Instant>;
+    let mut scanning = false;
+    let mut launching = None::<(u32, Instant)>;
+    let mut last_launch = None::<Instant>;
+    let mut poll_at = Instant::now();
+    let mut active = 0;
+    let mut serial = 0;
+    let mut audio_requested = false;
+    let mut audio_permitted = false;
+    let mut settings = VideoSettings::for_peer(None);
+    while alive.load(Ordering::Acquire) && !tx.is_closed() {
+        match rx.recv_timeout(Duration::from_millis(if !windows.is_empty() {
+            4
+        } else if scanning || launching.is_some() {
+            50
+        } else {
+            200
+        })) {
+            Ok(app) => {
+                if !alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let id = app.stream;
+                match app.union {
+                    Some(Union::List(true)) if !scanning && launching.is_none() => {
+                        if last_list.is_some_and(|t| t.elapsed().as_millis() < 500) {
+                            continue;
+                        }
+                        last_list = Some(Instant::now());
+                        audio_requested = app.include_audio;
+                        settings = VideoSettings::for_peer(app.decoding.into_option());
+                        if app.include_apps {
+                            scanning = true;
+                            unsafe { ra_scan(ctx.0) };
+                        } else {
+                            list_windows(ctx.0, &tx, AppCatalog::new());
+                        }
+                    }
+                    Some(Union::Launch(token)) if id != 0 && !windows.contains_key(&id) => {
+                        if launching.is_some()
+                            || scanning
+                            || windows.len() >= MAX_WINDOWS
+                            || last_launch.is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                        {
+                            send(
+                                &tx,
+                                packet(id, Union::Closed("Busy or window limit reached".into())),
+                            );
+                        } else if unsafe { ra_launch(ctx.0, token) } {
+                            let now = Instant::now();
+                            launching = Some((id, now));
+                            last_launch = Some(now);
+                            poll_at = now;
+                        } else {
+                            send(
+                                &tx,
+                                packet(
+                                    id,
+                                    Union::Closed("Cannot start app. Press F5 to refresh".into()),
+                                ),
+                            );
+                        }
+                    }
+                    Some(Union::Open(wid))
+                        if id != 0
+                            && !windows.contains_key(&id)
+                            && !launching.is_some_and(|(request, _)| request == id) =>
+                    {
+                        if windows.len() < MAX_WINDOWS && unsafe { ra_open(ctx.0, id, wid) } {
+                            if let Ok(window) = Window::new(tx.clone(), settings) {
+                                windows.insert(id, window);
+                                continue;
+                            }
+                        }
+                        unsafe { ra_close(ctx.0, id) };
+                        send(
+                            &tx,
+                            packet(
+                                id,
+                                Union::Closed("Window unavailable or already open".into()),
+                            ),
+                        );
+                    }
+                    Some(Union::Closed(_)) => {
+                        if launching.is_some_and(|(request, _)| request == id) {
+                            launching = None;
+                            unsafe { ra_cancel(ctx.0) };
+                            continue;
+                        }
+                        windows.remove(&id);
+                        unsafe { ra_close(ctx.0, id) };
+                    }
+                    Some(Union::Ack(false)) => {
+                        if let Some(w) = windows.get_mut(&id) {
+                            if app.surface == 0
+                                && app.serial > 0
+                                && app.serial <= serial
+                                && (w.settings.format != CodecFormat::VP9 || w.settings.i444)
+                            {
+                                w.settings.format = CodecFormat::VP9;
+                                w.settings.i444 = false;
+                                w.fallback = true;
+                                unsafe { ra_retry(ctx.0, id) };
+                            }
+                        }
+                    }
+                    Some(Union::Input(input))
+                        if windows.contains_key(&id) && input.x <= 65535 && input.y <= 65535 =>
+                    {
+                        let kind = input.kind.value();
+                        if kind == 0 {
+                            active = id;
+                        }
+                        if kind == 1 && id == active {
+                            active = 0;
+                        }
+                        let delivered = match kind {
+                            9 if app.surface == 0 => unsafe {
+                                ra_resize(ctx.0, id, input.x, input.y)
+                            },
+                            10 if app.surface == 0 && input.text.len() <= 1024 => {
+                                let text: Vec<_> = input.text.encode_utf16().collect();
+                                unsafe { ra_text(ctx.0, id, text.as_ptr(), text.len()) }
+                            }
+                            0..=8 => unsafe {
+                                ra_input(
+                                    ctx.0,
+                                    id,
+                                    app.surface,
+                                    kind,
+                                    input.x,
+                                    input.y,
+                                    input.code,
+                                    input.modifiers,
+                                )
+                            },
+                            _ => false,
+                        };
+                        if !delivered {
+                            // A focus change or a disappearing menu invalidates only this event.
+                            log::trace!("RemoteApp input target temporarily unavailable");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        while let Ok(event) = feedback.try_recv() {
+            match event {
+                Feedback::Fetched(id, surface, serial) => {
+                    if let Some(window) = windows.get_mut(&id) {
+                        window.fetched(surface, serial);
+                    }
+                }
+                Feedback::AudioPermission(allowed) => audio_permitted = allowed,
+                Feedback::AudioFetched(id) => {
+                    if let Some(w) = windows.get_mut(&id) {
+                        w.audio_pending = false;
+                    }
+                }
+                Feedback::Delay(ms) => qos.user_network_delay(0, ms),
+                Feedback::Outstanding(ms) => qos.user_delay_response_elapsed(0, ms),
+            }
+        }
+        if scanning {
+            let mut catalog = AppCatalog::new();
+            if unsafe { ra_apps(ctx.0, add_app, (&mut catalog as *mut AppCatalog).cast()) } {
+                scanning = false;
+                list_windows(ctx.0, &tx, catalog);
+            }
+        }
+        if windows.is_empty() && launching.is_none() {
+            continue;
+        }
+        unsafe { ra_refresh(ctx.0) };
+        if let Some((id, started)) = launching {
+            let now = Instant::now();
+            if now >= poll_at {
+                poll_at = now + Duration::from_millis(100);
+                let mut catalog = AppCatalog::new();
+                let rc = unsafe {
+                    ra_match(ctx.0, add_window, (&mut catalog as *mut AppCatalog).cast())
+                };
+                let result = match rc {
+                    1 => Some(Union::Catalog(catalog)),
+                    0 if started.elapsed() < Duration::from_secs(60) => None,
+                    0 => Some(Union::Closed(
+                        "No shareable window appeared. Press F5 to refresh".into(),
+                    )),
+                    _ => Some(Union::Closed("App failed to start or exited".into())),
+                };
+                if let Some(body) = result {
+                    unsafe { ra_cancel(ctx.0) };
+                    launching = None;
+                    send(&tx, packet(id, body));
+                }
+            }
+        }
+        // Several windows of the same process share one audio source. Lowest live
+        // stream id wins, even if the user changes the keyboard focus.
+        let mut sources = [(0u32, 0u32); MAX_WINDOWS];
+        if audio_requested && audio_permitted {
+            for (slot, &id) in sources.iter_mut().zip(windows.keys()) {
+                *slot = (id, unsafe { ra_audio_source(ctx.0, id) });
+            }
+        }
+        windows.retain(|&id, window| {
+            window.poll_audio(ctx.0, id, &tx, owns_audio_source(id, &sources));
+            if window.poll(
+                ctx.0,
+                id,
+                &tx,
+                &mut serial,
+                id == active || active == 0,
+                &mut qos,
+            ) {
+                return true;
+            }
+            unsafe { ra_close(ctx.0, id) };
+            send(
+                &tx,
+                packet(id, Union::Closed("Window closed or capture stopped".into())),
+            );
+            false
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base::message_proto::{supported_decoding::PreferCodec, Chroma, CodecAbility, Message};
+    use hbb_common::protobuf::Message as _;
+    use scrap::{codec::Decoder, CodecFormat, ImageFormat, ImageRgb};
+
+    #[test]
+    fn installed_apps_launch_and_app_audio_require_an_app_only_login() {
+        let (tx, _receiver) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        let (commands, requests) = mpsc::sync_channel(4);
+        let mut host = Some(Host {
+            feedback: mpsc::channel().0,
+            commands,
+            running: Arc::new(AtomicBool::new(true)),
+        });
+        let mut login = LoginRequest::new();
+        let mut list = packet(0, Union::List(true));
+        list.include_apps = true;
+        list.include_audio = true;
+        let launch = packet(1, Union::Launch(u64::MAX));
+        Host::handle(&mut host, &tx, list.clone(), &login);
+        Host::handle(&mut host, &tx, launch.clone(), &login);
+        assert_eq!(requests.try_recv().unwrap(), packet(0, Union::List(true)));
+        assert!(requests.try_recv().is_err());
+
+        login.set_remote_app_only(true);
+        Host::handle(&mut host, &tx, list, &login);
+        Host::handle(&mut host, &tx, launch, &login);
+        let allowed = requests.try_recv().unwrap();
+        assert!(allowed.include_apps && allowed.include_audio);
+        assert_eq!(requests.try_recv().unwrap().launch(), u64::MAX);
+    }
+
+    #[test]
+    fn app_audio_follows_one_window_per_process_until_the_last_window_closes() {
+        let selected = [(3, 42), (2, 51), (1, 42)];
+        assert!(owns_audio_source(1, &selected));
+        assert!(owns_audio_source(2, &selected));
+        assert!(!owns_audio_source(3, &selected));
+        assert!(owns_audio_source(3, &selected[..2]));
+        assert!(!owns_audio_source(3, &[(3, 0)]));
+        assert!(!owns_audio_source(3, &[]));
+    }
+
+    #[test]
+    fn application_audio_is_decodable_as_stereo_opus_on_its_own_stream() {
+        use magnum_opus::{Channels::Stereo, Decoder as AudioDecoder};
+        let mut encoder = AudioEncoder::application().unwrap();
+        let mut decoder = AudioDecoder::new(48000, Stereo).unwrap();
+        let mut samples = [0.; 960];
+        for (i, pair) in samples.chunks_exact_mut(2).enumerate() {
+            pair.fill((i as f32 * std::f32::consts::PI / 24.).sin() * 0.5);
+        }
+        let audio = encoder.application_frame(&samples).unwrap().unwrap();
+        let bytes = message(packet(2, Union::Audio(audio)))
+            .write_to_bytes()
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(!msg.has_audio_frame());
+        let app = msg.remote_app();
+        assert_eq!((app.stream, app.surface), (2, 0));
+        let mut output = [0.; 960];
+        assert_eq!(
+            decoder
+                .decode_float(&app.audio().data, &mut output, false)
+                .unwrap(),
+            480
+        );
+        assert!(output.iter().any(|v| v.abs() > 0.1));
+    }
+
+    #[test]
+    fn full_chroma_requires_both_preference_and_decoder_support() {
+        let mut peer = SupportedDecoding {
+            ability_vp9: 1,
+            prefer: PreferCodec::VP9.into(),
+            i444: Some(CodecAbility {
+                vp9: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        assert!(!VideoSettings::for_peer(Some(peer.clone())).i444);
+        peer.prefer_chroma = Chroma::I444.into();
+        assert!(VideoSettings::for_peer(Some(peer.clone())).i444);
+        peer.i444 = None.into();
+        assert!(!VideoSettings::for_peer(Some(peer)).i444);
+    }
+
+    #[test]
+    fn still_window_skips_duplicates_but_refreshes_after_decoder_fallback() {
+        let mut video = Video::new(VideoSettings::for_peer(None));
+        for (i, (w, h, retry, send)) in [
+            (320, 160, false, true),
+            (320, 160, false, false),
+            (320, 160, true, true),
+            (160, 320, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut frame = Frame::default();
+            frame.app.width = w;
+            frame.app.height = h;
+            frame.quality = 1.0;
+            frame.fallback = retry;
+            frame.bgra = [0, 0, 255, 255].repeat((w * h) as usize);
+            assert_eq!(video.encode(&mut frame, i as i64 * 33).unwrap(), send);
+            assert_eq!(frame.app.has_video(), send);
+        }
+    }
+
+    #[test]
+    fn vp9_round_trip_preserves_stream_color_and_resized_dimensions() {
+        let mut encoder = Video::new(VideoSettings::for_peer(None));
+        let mut decoder = Decoder::new(CodecFormat::VP9, None);
+        for (seq, (width, height)) in [(322, 164), (456, 224)].into_iter().enumerate() {
+            let mut frame = Frame::default();
+            frame.app.stream = 2;
+            frame.quality = 1.8;
+            frame.app.width = width;
+            frame.app.height = height;
+            frame.bgra = [0, 0, 255, 255].repeat((width * height) as usize);
+            encoder.encode(&mut frame, 10 + seq as i64 * 33).unwrap();
+            let wire = message(frame.app).write_to_bytes().unwrap();
+            let app = Message::parse_from_bytes(&wire).unwrap().take_remote_app();
+            assert_eq!(app.stream, 2);
+            let mut image = ImageRgb::new(ImageFormat::ARGB, 1);
+            let mut chroma = None;
+            assert!(decoder
+                .handle_video_frame(
+                    app.video().union.as_ref().unwrap(),
+                    &mut image,
+                    &mut Default::default(),
+                    &mut true,
+                    &mut chroma
+                )
+                .unwrap());
+            assert_eq!(chroma, Some(Chroma::I420));
+            assert_eq!((image.w, image.h), (width as usize, height as usize));
+            assert!(image.raw[2] > 230 && image.raw[0] < 25 && image.raw[1] < 25);
+        }
+    }
+}

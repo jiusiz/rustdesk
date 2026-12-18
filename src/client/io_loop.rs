@@ -86,6 +86,7 @@ pub struct Remote<T: InvokeUiSession> {
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
     is_connected: bool,
+    remote_app_only: bool,
     // Whether the scheduled initial snapshot may still be sent.
     // The connection loop clears this when handling its result or a live clipboard update.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -101,6 +102,8 @@ pub struct Remote<T: InvokeUiSession> {
     last_auto_fps: Option<usize>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
+    #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+    remote_app: Option<crate::remote_app::controller::Controller>,
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
@@ -112,6 +115,7 @@ struct ParsedPeerInfo {
     is_installed: bool,
     idd_impl: String,
     support_view_camera: bool,
+    remote_app: bool,
     support_terminal: bool,
 }
 
@@ -129,7 +133,9 @@ impl<T: InvokeUiSession> Remote<T> {
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
+        let remote_app_only = handler.lc.read().unwrap().remote_app_only();
         Self {
+            remote_app_only,
             handler,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
@@ -155,6 +161,8 @@ impl<T: InvokeUiSession> Remote<T> {
             last_auto_fps: None,
             chroma: Default::default(),
             last_record_state: false,
+            #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+            remote_app: None,
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
@@ -165,7 +173,7 @@ impl<T: InvokeUiSession> Remote<T> {
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
-            if self.handler.is_default() {
+            if self.handler.is_default() && !self.remote_app_only {
                 // It is ok to call this function multiple times.
                 ContextSend::enable(true);
                 Some(crate::SimpleCallOnReturn {
@@ -264,7 +272,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut rx_clip_client_holder = (Arc::new(TokioMutex::new(rx)), None);
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 {
-                    if self.handler.is_default() {
+                    if self.handler.is_default() && !self.remote_app_only {
                         (self.client_conn_id, rx_clip_client_holder.0) =
                             clipboard::get_rx_cliprdr_client(&self.handler.get_id());
                         log::debug!("get cliprdr client for conn_id {}", self.client_conn_id);
@@ -483,7 +491,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
 
         #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-        if self.handler.is_default() && _set_disconnected_ok {
+        if self.handler.is_default() && !self.remote_app_only && _set_disconnected_ok {
             // Linux client cleanup runs synchronously in try_stop_clipboard() before FUSE is
             // unmounted. Keep this async path for other file-clipboard platforms.
             crate::clipboard::try_empty_clipboard_files(ClipboardSide::Client, self.client_conn_id);
@@ -763,7 +771,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     // round reuses this peer's file clipboard channel. Give it up before the
                     // wait, or this round's cleanup removes the channel the next one is using.
                     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-                    clipboard::remove_channel_by_conn_id(self.client_conn_id);
+                    if !self.remote_app_only {
+                        clipboard::remove_channel_by_conn_id(self.client_conn_id);
+                    }
                     // The next round also loads the saved transfer jobs as soon as it logs in.
                     // The wait discards what arrives, so the jobs no longer change after this.
                     let _ = self.sync_jobs_status_to_local().await;
@@ -818,6 +828,40 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                if self.remote_app_only
+                    && !matches!(
+                        msg.union.as_ref(),
+                        Some(
+                            message::Union::RemoteApp(_)
+                                | message::Union::Auth2fa(_)
+                                | message::Union::Clipboard(_)
+                                | message::Union::MultiClipboards(_)
+                        )
+                    )
+                {
+                    return true;
+                }
+                #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                if let Some(message::Union::RemoteApp(app)) = &msg.union {
+                    if !self.is_connected || !self.peer_info.remote_app {
+                        return true;
+                    }
+                    if app.list() && self.remote_app.as_ref().map_or(true, |c| c.finished()) {
+                        self.remote_app = crate::remote_app::controller::Controller::start(
+                            self.handler.clone(),
+                            self.sender.clone(),
+                        );
+                        if self.remote_app.is_none() && self.remote_app_only {
+                            self.handler.on_error("Remote apps are unavailable");
+                            return false;
+                        }
+                    }
+                    if self.remote_app.is_none()
+                        || (app.has_input() && self.handler.lc.read().unwrap().view_only.v)
+                    {
+                        return true;
+                    }
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
@@ -1475,7 +1519,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn sync_jobs_status_to_local(&mut self) -> bool {
-        if !self.is_connected {
+        if !self.is_connected || self.remote_app_only {
             return false;
         }
         let mut config: PeerConfig = self.handler.load_config();
@@ -1716,7 +1760,19 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
+                #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                Some(message::Union::RemoteApp(app)) => {
+                    if let Some(controller) = &self.remote_app {
+                        if !controller.receive(app).await {
+                            self.remote_app = None;
+                        }
+                    }
+                }
                 Some(message::Union::VideoFrame(vf)) => {
+                    if self.remote_app_only {
+                        self.handler.on_error("Remote apps are unavailable");
+                        return false;
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");
@@ -1778,6 +1834,18 @@ impl<T: InvokeUiSession> Remote<T> {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
+                        if self.remote_app_only {
+                            if !pi.remote_app_only || !pi.displays.is_empty() || !self.peer_info.remote_app {
+                                self.handler.on_error("Remote apps are unavailable");
+                                return false;
+                            }
+                            if !*self.handler.server_keyboard_enabled.read().unwrap()
+                                || self.handler.lc.read().unwrap().view_only.v
+                            {
+                                self.handler.on_error("Remote apps require keyboard and mouse control");
+                                return false;
+                            }
+                        }
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
@@ -1842,6 +1910,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                        if self.remote_app_only {
+                            self.handler.send(Data::Message(crate::remote_app::controller::list(&self.handler)));
+                        }
                     }
                     _ => {}
                 },
@@ -1959,7 +2031,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-                Some(message::Union::Cliprdr(clip)) => {
+                Some(message::Union::Cliprdr(clip)) if !self.remote_app_only => {
                     self.handle_cliprdr_msg(clip, peer).await;
                 }
                 Some(message::Union::FileResponse(fr)) => {
@@ -2287,7 +2359,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
-                    Some(misc::Union::AudioFormat(f)) => {
+                    Some(misc::Union::AudioFormat(f)) if !self.remote_app_only => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
                     Some(misc::Union::ChatMessage(c)) => {
@@ -2326,7 +2398,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 crate::flutter::update_file_clipboard_required();
                                 self.handler.set_permission("file", p.enabled);
                                 #[cfg(feature = "unix-file-copy-paste")]
-                                if !p.enabled {
+                                if !p.enabled && !self.remote_app_only {
                                     try_empty_clipboard_files(
                                         ClipboardSide::Client,
                                         self.client_conn_id,
@@ -2502,7 +2574,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
-                    if !self.handler.lc.read().unwrap().disable_audio.v {
+                    if !self.remote_app_only && !self.handler.lc.read().unwrap().disable_audio.v {
                         self.audio_sender
                             .send(MediaData::AudioFrame(Box::new(frame)))
                             .ok();
@@ -2622,6 +2694,7 @@ impl<T: InvokeUiSession> Remote<T> {
             self.peer_info.support_terminal = features.terminal;
         }
 
+        self.peer_info.remote_app = false;
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
         {
@@ -2636,6 +2709,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 .flatten()
                 .unwrap_or_default()
                 .to_string();
+            self.peer_info.remote_app = ((cfg!(windows) && pi.platform == crate::common::PLATFORM_MACOS)
+                || (cfg!(target_os = "macos") && pi.platform == crate::common::PLATFORM_WINDOWS))
+                && platform_additions
+                    .get("remote_app")
+                    .and_then(|v| v.as_str())
+                    == Some("1");
             self.peer_info.support_view_camera = platform_additions
                 .get("support_view_camera")
                 .map(|v| v.as_bool())
@@ -3202,6 +3281,40 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
         let remote = Remote::new(Session::<FlutterHandler>::default(), receiver, sender);
         (remote, peer.unwrap(), far)
+    }
+
+    #[tokio::test]
+    async fn remote_app_refuses_desktop_login_and_video() {
+        let (remote, mut peer, _far) = remote_and_peer().await;
+        let handler = remote.handler;
+        assert!(handler.lc.write().unwrap().set_login_method("remote-app"));
+        let mut remote = Remote::new(handler, remote.receiver, remote.sender);
+        let mut reply = Message::new();
+        let mut pi = PeerInfo {
+            platform: if cfg!(target_os = "macos") {
+                crate::common::PLATFORM_WINDOWS.into()
+            } else {
+                crate::common::PLATFORM_MACOS.into()
+            },
+            platform_additions: r#"{"remote_app":"1"}"#.into(),
+            ..Default::default()
+        };
+        for standalone in [false, true] {
+            pi.remote_app_only = standalone;
+            pi.displays = vec![Default::default()];
+            reply.mut_login_response().set_peer_info(pi.clone());
+            assert!(
+                !remote
+                    .handle_msg_from_peer(&reply.write_to_bytes().unwrap(), &mut peer)
+                    .await
+            );
+        }
+        reply.set_video_frame(Default::default());
+        assert!(
+            !remote
+                .handle_msg_from_peer(&reply.write_to_bytes().unwrap(), &mut peer)
+                .await
+        );
     }
 
     async fn arrives(far: &mut Stream) -> bool {

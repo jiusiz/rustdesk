@@ -190,6 +190,23 @@ impl Encoder {
             EncodingUpdate::Check => {}
         }
 
+        let (format, usable) = Self::select_codec(&decodings, true);
+        let mut current = ENCODE_CODEC_FORMAT.lock().unwrap();
+        *USABLE_ENCODING.lock().unwrap() = Some(usable);
+        *current = format;
+    }
+
+    /// Independent streams must not change the common codec of the desktop subscribers.
+    pub fn negotiate_for_peer(peer: SupportedDecoding) -> (CodecFormat, bool) {
+        let decodings = HashMap::from([(0, peer)]);
+        let (format, _) = Self::select_codec(&decodings, false);
+        (format, Self::supports_i444(&decodings, format))
+    }
+
+    fn select_codec(
+        decodings: &HashMap<i32, SupportedDecoding>,
+        log_selection: bool,
+    ) -> (CodecFormat, SupportedEncoding) {
         let vp8_useable = decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_vp8 > 0);
         let av1_useable = decodings.len() > 0
             && decodings.iter().all(|(_, s)| s.ability_av1 > 0)
@@ -234,7 +251,6 @@ impl Encoder {
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
         let h265_useable =
             _all_support_h265_decoding && (h265vram_encoding || h265hw_encoding.is_some());
-        let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
         let preferences: Vec<_> = decodings
             .iter()
             .filter(|(_, s)| {
@@ -246,13 +262,13 @@ impl Encoder {
             })
             .map(|(_, s)| s.prefer)
             .collect();
-        *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
+        let usable = SupportedEncoding {
             vp8: vp8_useable,
             av1: av1_useable,
             h264: h264_useable,
             h265: h265_useable,
             ..Default::default()
-        });
+        };
         // find the most frequent preference
         let mut counts = Vec::new();
         for pref in &preferences {
@@ -290,7 +306,7 @@ impl Encoder {
             }
         }
 
-        *format = match preference {
+        let format = match preference {
             PreferCodec::VP8 => CodecFormat::VP8,
             PreferCodec::VP9 => CodecFormat::VP9,
             PreferCodec::AV1 => CodecFormat::AV1,
@@ -310,7 +326,7 @@ impl Encoder {
             }
             PreferCodec::Auto => auto_codec,
         };
-        if decodings.len() > 0 {
+        if log_selection && !decodings.is_empty() {
             log::info!(
                 "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
             );
@@ -318,9 +334,10 @@ impl Encoder {
                 "connection count: {}, used preference: {:?}, encoder: {:?}",
                 decodings.len(),
                 preference,
-                *format
+                format
             )
         }
+        (format, usable)
     }
 
     #[inline]
@@ -401,22 +418,24 @@ impl Encoder {
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
-        let prefer_i444 = decodings
-            .iter()
-            .all(|d| d.1.prefer_chroma == Chroma::I444.into());
-        let i444_useable = match config {
-            EncoderCfg::VPX(vpx) => match vpx.codec {
-                VpxVideoCodecId::VP8 => false,
-                VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
-            },
-            EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
-            #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => false,
-            #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => false,
+        let format = match config {
+            EncoderCfg::VPX(vpx) if matches!(vpx.codec, VpxVideoCodecId::VP9) => CodecFormat::VP9,
+            EncoderCfg::AOM(_) => CodecFormat::AV1,
+            _ => return false,
         };
-        prefer_i444 && i444_useable && !decodings.is_empty()
+        Self::supports_i444(&PEER_DECODINGS.lock().unwrap(), format)
+    }
+
+    fn supports_i444(decodings: &HashMap<i32, SupportedDecoding>, format: CodecFormat) -> bool {
+        !decodings.is_empty()
+            && decodings.values().all(|peer| {
+                peer.prefer_chroma == Chroma::I444.into()
+                    && match format {
+                        CodecFormat::VP9 => peer.i444.vp9,
+                        CodecFormat::AV1 => peer.i444.av1,
+                        _ => false,
+                    }
+            })
     }
 }
 

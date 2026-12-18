@@ -5,25 +5,41 @@ pub(super) enum LoginMethod {
     #[default]
     Automatic,
     RequestApproval,
+    RemoteApp,
+    RemoteAppApproval,
 }
 
 impl LoginConfigHandler {
     pub(crate) fn set_login_method(&mut self, method: &str) -> bool {
         self.login_method = match method {
             "request-approval" => LoginMethod::RequestApproval,
+            "remote-app" => LoginMethod::RemoteApp,
+            "remote-app-approval" => LoginMethod::RemoteAppApproval,
             _ => return false,
         };
         true
     }
 
     pub(crate) fn skips_saved_password(&self) -> bool {
-        self.login_method != LoginMethod::Automatic
+        matches!(
+            self.login_method,
+            LoginMethod::RequestApproval | LoginMethod::RemoteAppApproval
+        )
+    }
+
+    pub(crate) fn remote_app_only(&self) -> bool {
+        matches!(
+            self.login_method,
+            LoginMethod::RemoteApp | LoginMethod::RemoteAppApproval
+        )
     }
 
     pub(crate) fn get_login_method(&self) -> &'static str {
         match self.login_method {
             LoginMethod::Automatic => "",
             LoginMethod::RequestApproval => "request-approval",
+            LoginMethod::RemoteApp => "remote-app",
+            LoginMethod::RemoteAppApproval => "remote-app-approval",
         }
     }
 }
@@ -55,6 +71,42 @@ mod tests {
             .login_request()
             .password
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn remote_app_negotiates_before_sending_any_login() {
+        for method in ["remote-app", "remote-app-approval"] {
+            let session = Session::<FlutterHandler>::default();
+            assert!(session.lc.write().unwrap().set_login_method(method));
+            let (mut stream, mut peer) = connection().await;
+            for supported in [false, true] {
+                let ok = client::handle_hash(
+                    session.lc.clone(),
+                    "preset password",
+                    Hash {
+                        salt: "salt".into(),
+                        challenge: "challenge".into(),
+                        supports_remote_app_only: supported,
+                        ..Default::default()
+                    },
+                    &session,
+                    &mut Default::default(),
+                    &mut stream,
+                )
+                .await;
+                assert_eq!(ok, supported);
+                if !supported {
+                    assert!(peer.next_timeout(100).await.is_none());
+                    continue;
+                }
+                let bytes = peer.next_timeout(3000).await.unwrap().unwrap();
+                let msg = Message::parse_from_bytes(&bytes).unwrap();
+                let login = msg.login_request();
+                assert!(login.remote_app_only());
+                assert_eq!(login.password.is_empty(), method == "remote-app-approval");
+                assert!(login.option.supported_decoding.is_none());
+            }
+        }
     }
 
     #[test]

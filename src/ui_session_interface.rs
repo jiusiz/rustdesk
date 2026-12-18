@@ -391,6 +391,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn toggle_option(&self, name: String) {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+        if name == "remote_app" {
+            self.send(Data::Message(crate::remote_app::controller::list(self)));
+            return;
+        }
         let msg = self.lc.write().unwrap().toggle_option(name.clone());
         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
         if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
@@ -436,6 +441,7 @@ impl<T: InvokeUiSession> Session<T> {
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
+            && !lc.remote_app_only()
             && !lc.view_only.v
     }
 
@@ -1821,6 +1827,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     fn handle_peer_info(&self, mut pi: PeerInfo) {
         log::debug!("handle_peer_info :{:?}", pi);
         self.lc.write().unwrap().peer_info = Some(pi.clone());
+        if self.lc.read().unwrap().remote_app_only() {
+            self.lc.write().unwrap().handle_peer_info(&pi);
+            self.set_peer_info(&pi);
+            return;
+        }
         if pi.current_display as usize >= pi.displays.len() {
             pi.current_display = 0;
         }

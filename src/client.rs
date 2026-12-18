@@ -3420,6 +3420,16 @@ impl LoginConfigHandler {
             }
         }
         let view_only = self.get_toggle_option("view-only");
+        if self.remote_app_only() {
+            let disabled = view_only || self.disable_clipboard.v;
+            msg.disable_clipboard = (if disabled {
+                BoolOption::Yes
+            } else {
+                BoolOption::No
+            })
+            .into();
+            return Some(msg);
+        }
         if view_only {
             msg.disable_keyboard = BoolOption::Yes.into();
         }
@@ -3876,7 +3886,7 @@ impl LoginConfigHandler {
             my_id,
             my_name: display_name,
             my_platform,
-            option: self.get_option_message(true).into(),
+            option: self.get_option_message(!self.remote_app_only()).into(),
             session_id: self.session_id,
             version: crate::VERSION.to_string(),
             os_login,
@@ -3888,6 +3898,7 @@ impl LoginConfigHandler {
             lr.password.clear();
         }
         match self.conn_type {
+            ConnType::DEFAULT_CONN if self.remote_app_only() => lr.set_remote_app_only(true),
             ConnType::FILE_TRANSFER => lr.set_file_transfer(FileTransfer {
                 dir: self.get_remote_dir(),
                 show_hidden: !self.get_option("remote_show_hidden").is_empty(),
@@ -4219,7 +4230,7 @@ fn fps_calculate(
     }
 }
 
-fn get_hwcodec_config() {
+pub(crate) fn get_hwcodec_config() {
     // for sciter and unilink
     #[cfg(feature = "hwcodec")]
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -4667,6 +4678,10 @@ pub async fn handle_hash(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> bool {
+    if lc.read().unwrap().remote_app_only() && !hash.supports_remote_app_only {
+        interface.on_error("Remote apps are unavailable");
+        return false;
+    }
     lc.write().unwrap().hash = hash.clone();
     // Take care of password application order
 
@@ -4857,10 +4872,13 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let msg_out = lc
-        .read()
-        .unwrap()
-        .create_login_msg(os_username, os_password, password);
+    let msg_out = {
+        let lc = lc.read().unwrap();
+        if lc.remote_app_only() && !lc.hash.supports_remote_app_only {
+            bail!("Remote apps are unavailable");
+        }
+        lc.create_login_msg(os_username, os_password, password)
+    };
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
 }

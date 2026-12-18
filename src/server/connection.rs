@@ -314,6 +314,7 @@ struct StartCmIpcPara {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum AuthConnType {
     Remote,
+    RemoteApp,
     FileTransfer,
     PortForward,
     ViewCamera,
@@ -324,6 +325,7 @@ impl AuthConnType {
     fn as_str(self) -> &'static str {
         match self {
             AuthConnType::Remote => "remote",
+            AuthConnType::RemoteApp => "remote_app",
             AuthConnType::FileTransfer => "file_transfer",
             AuthConnType::PortForward => "port_forward",
             AuthConnType::ViewCamera => "view_camera",
@@ -382,6 +384,8 @@ impl TerminalUserToken {
 }
 pub struct Connection<'a> {
     inner: ConnInner,
+    #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+    remote_app: Option<crate::remote_app::host::Host>,
     display_idx: usize,
     stream: &'a mut Stream,
     server: super::ServerPtrWeak,
@@ -600,6 +604,8 @@ impl Connection<'_> {
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
+            #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+            supports_remote_app_only: crate::remote_app::host::available(),
             ..Default::default()
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -619,6 +625,8 @@ impl Connection<'_> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Connection {
+            #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+            remote_app: None,
             inner: ConnInner {
                 id,
                 tx: Some(tx),
@@ -794,6 +802,10 @@ impl Connection<'_> {
 
         let mut manual_disconnect = false;
         loop {
+            #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+            if conn.remote_app.is_some() && !conn.peer_keyboard_enabled() {
+                conn.remote_app = None;
+            }
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -881,7 +893,7 @@ impl Connection<'_> {
                                     );
                                     s.write().unwrap().subscribe(
                                         NAME_CURSOR,
-                                        conn.inner.clone(), enabled || conn.show_remote_cursor);
+                                        conn.inner.clone(), !conn.lr.has_remote_app_only() && (enabled || conn.show_remote_cursor));
                                 }
                             } else if &name == "clipboard" {
                                 conn.clipboard = enabled;
@@ -893,6 +905,10 @@ impl Connection<'_> {
                                 }
                             } else if &name == "audio" {
                                 conn.audio = enabled;
+                                #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                                if let Some(host) = &conn.remote_app {
+                                    host.audio_permission(enabled);
+                                }
                                 conn.send_permission(Permission::Audio, enabled).await;
                                 if conn.authorized {
                                     if let Some(s) = conn.server.upgrade() {
@@ -1148,6 +1164,21 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    if conn.lr.has_remote_app_only() && !value.has_remote_app() {
+                        continue;
+                    }
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                    if value.has_remote_app() && conn.remote_app.is_none() && !value.remote_app().has_closed() {
+                        continue;
+                    }
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                    if let (Some(host), Some(message::Union::RemoteApp(app))) = (&conn.remote_app, &value.union) {
+                        host.fetched(app);
+                        if app.has_audio() && (!conn.audio || !conn.lr.remote_app_only()
+                            || instant.elapsed() > Duration::from_millis(200)) {
+                            continue;
+                        }
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
@@ -1159,6 +1190,11 @@ impl Connection<'_> {
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
+                    if conn.lr.has_remote_app_only()
+                        && (value.has_video_frame() || value.has_audio_frame() || value.misc().has_audio_format())
+                    {
+                        continue;
+                    }
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1285,6 +1321,10 @@ impl Connection<'_> {
                             ..Default::default()
                         });
                         conn.send(msg_out.into()).await;
+                    }
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                    if let (Some(host), Some(sent)) = (&conn.remote_app, conn.last_test_delay) {
+                        host.outstanding(sent.elapsed().as_millis());
                     }
                     if conn.is_authed_remote_conn() || conn.view_camera {
                         if let Some(last_test_delay) = conn.last_test_delay {
@@ -2017,6 +2057,8 @@ impl Connection<'_> {
             (3, AuthConnType::ViewCamera)
         } else if self.terminal {
             (4, AuthConnType::Terminal)
+        } else if self.lr.has_remote_app_only() {
+            (0, AuthConnType::RemoteApp)
         } else {
             (0, AuthConnType::Remote)
         };
@@ -2118,6 +2160,10 @@ impl Connection<'_> {
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
         }
+        #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+        if crate::remote_app::host::available() {
+            platform_additions.insert("remote_app".into(), json!("1"));
+        }
         #[cfg(target_os = "macos")]
         if camera::is_camera_supported() {
             platform_additions.insert("support_view_camera".into(), json!(true));
@@ -2208,10 +2254,13 @@ impl Connection<'_> {
         #[allow(unused_mut)]
         let mut wait_session_id_confirm = false;
         #[cfg(windows)]
-        if !self.terminal {
+        if !self.terminal && auth_conn_type != AuthConnType::RemoteApp {
             self.handle_windows_specific_session(&mut pi, &mut wait_session_id_confirm);
         }
-        if self.file_transfer.is_some() || self.terminal {
+        if auth_conn_type == AuthConnType::RemoteApp {
+            pi.remote_app_only = true;
+            res.set_peer_info(pi);
+        } else if self.file_transfer.is_some() || self.terminal {
             res.set_peer_info(pi);
         } else if self.view_camera {
             let supported_encoding = scrap::codec::Encoder::supported_encoding();
@@ -2319,6 +2368,10 @@ impl Connection<'_> {
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+        if auth_conn_type == AuthConnType::RemoteApp {
+            self.subscribe_remote_app();
+            return true;
+        }
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
@@ -2384,7 +2437,30 @@ impl Connection<'_> {
         self.port_forward_socket.is_some() || self.port_forward_mux.is_some()
     }
 
+    fn subscribe_remote_app(&mut self) {
+        self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
+        self.disable_audio = true;
+        self.disable_clipboard = !self
+            .options_in_login
+            .take()
+            .is_some_and(|options| options.disable_clipboard.enum_value() == Ok(BoolOption::No));
+        if let Some(server) = self.server.upgrade() {
+            let mut server = server.write().unwrap();
+            server
+                .connections
+                .insert(self.inner.id(), self.inner.clone());
+            server.subscribe(
+                super::clipboard_service::NAME,
+                self.inner.clone(),
+                self.can_sub_clipboard_service(),
+            );
+        }
+    }
+
     fn try_sub_monitor_services(&mut self) {
+        if self.lr.has_remote_app_only() {
+            return;
+        }
         let is_remote = self.is_remote();
         if is_remote && !self.services_subed {
             self.services_subed = true;
@@ -2954,6 +3030,7 @@ impl Connection<'_> {
                 push(&port.to_le_bytes());
                 push(&[*multiplex as u8]);
             }
+            Some(login_request::Union::RemoteAppOnly(_)) => push(b"remote_app"),
             // Variants this build does not know execute as remote, so they latch as remote.
             None | Some(_) => push(b"remote"),
         }
@@ -2965,6 +3042,7 @@ impl Connection<'_> {
         match lr.union.as_ref() {
             Some(login_request::Union::FileTransfer(_)) => "file_transfer",
             Some(login_request::Union::ViewCamera(_)) => "view_camera",
+            Some(login_request::Union::RemoteAppOnly(_)) => "remote_app",
             Some(login_request::Union::Terminal(_)) => "terminal",
             Some(login_request::Union::PortForward(_)) => "port_forward",
             _ => "remote",
@@ -3050,6 +3128,13 @@ impl Connection<'_> {
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            if lr.has_remote_app_only()
+                && (!lr.remote_app_only() || !self.hash.supports_remote_app_only)
+            {
+                self.send_login_error_before_close("Remote apps are unavailable")
+                    .await;
+                return false;
+            }
             if !self.check_login_scope(&lr).await {
                 return false;
             }
@@ -3287,6 +3372,10 @@ impl Connection<'_> {
                         .lock()
                         .unwrap()
                         .user_network_delay(self.inner.id(), new_delay);
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                    if let Some(host) = &self.remote_app {
+                        host.delay(new_delay);
+                    }
                     self.network_delay = new_delay;
                 }
             }
@@ -3339,6 +3428,31 @@ impl Connection<'_> {
                 return true;
             }
             match msg.union {
+                #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+                Some(message::Union::RemoteApp(app))
+                    if matches!(
+                        self.authed_conn_type(),
+                        Some(AuthConnType::Remote | AuthConnType::RemoteApp)
+                    ) && self.peer_keyboard_enabled() =>
+                {
+                    if app.has_input() {
+                        self.update_auto_disconnect_timer();
+                    }
+                    if let Some(tx) = &self.inner.tx_video {
+                        let list = app.list();
+                        crate::remote_app::host::Host::handle(
+                            &mut self.remote_app,
+                            tx,
+                            app,
+                            &self.lr,
+                        );
+                        if list {
+                            if let Some(host) = &self.remote_app {
+                                host.audio_permission(self.audio);
+                            }
+                        }
+                    }
+                }
                 #[allow(unused_mut)]
                 Some(message::Union::MouseEvent(mut me)) => {
                     if self.is_authed_view_camera_conn() {
@@ -6078,14 +6192,22 @@ impl Connection<'_> {
     }
 
     fn should_handle_text_clipboard_message(&self) -> bool {
-        matches!(self.authed_conn_type(), Some(AuthConnType::Remote))
+        matches!(
+            self.authed_conn_type(),
+            Some(AuthConnType::Remote | AuthConnType::RemoteApp)
+        )
     }
 
     fn scoped_update_option_message(&self, option: &OptionMessage) -> Option<OptionMessage> {
         match self.authed_conn_type() {
             Some(AuthConnType::ViewCamera) => Self::scoped_view_camera_option(option).0,
             Some(AuthConnType::Terminal) => Self::scoped_terminal_login_option(option).0,
-            Some(AuthConnType::Remote | AuthConnType::FileTransfer | AuthConnType::PortForward)
+            Some(
+                AuthConnType::Remote
+                | AuthConnType::RemoteApp
+                | AuthConnType::FileTransfer
+                | AuthConnType::PortForward,
+            )
             | None => None,
         }
     }
@@ -6164,7 +6286,7 @@ impl Connection<'_> {
             AuthConnType::Remote => (Some(option.clone()), None),
             AuthConnType::ViewCamera => Self::scoped_view_camera_option(option),
             AuthConnType::Terminal => Self::scoped_terminal_login_option(option),
-            AuthConnType::FileTransfer | AuthConnType::PortForward => {
+            AuthConnType::RemoteApp | AuthConnType::FileTransfer | AuthConnType::PortForward => {
                 let violation = Self::option_has_any_field(option).then_some("login.option");
                 (None, violation)
             }
@@ -6211,6 +6333,9 @@ impl Connection<'_> {
         }
         let allowed = match conn_type {
             AuthConnType::Remote => true,
+            AuthConnType::RemoteApp => {
+                msg.has_remote_app() || Self::is_text_clipboard_noop_compat_message(msg)
+            }
             AuthConnType::FileTransfer => Self::is_file_transfer_scoped_message(msg),
             AuthConnType::PortForward => Self::is_port_forward_scoped_message(msg),
             AuthConnType::ViewCamera => Self::is_view_camera_scoped_message(msg),
@@ -6445,6 +6570,7 @@ impl Connection<'_> {
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
             Some(message::Union::OsLogin(_)) => "os_login",
+            Some(message::Union::RemoteApp(_)) => "remote_app",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
             Some(_) => "message.other",
             None => "empty",
@@ -7973,6 +8099,51 @@ mod test {
                 Connection::authorized_message_scope_violation(conn_type, &msg),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn remote_app_rejects_desktop_requests_and_login_scope_changes() {
+        let mut login = LoginRequest::new();
+        let desktop = Connection::login_scope_digest(&login);
+        login.set_remote_app_only(true);
+        assert_ne!(desktop, Connection::login_scope_digest(&login));
+        assert_scopes(
+            AuthConnType::RemoteApp,
+            [
+                (msg(|m| m.mut_remote_app().set_list(true)), None),
+                (msg(|m| m.set_clipboard(Default::default())), None),
+                (
+                    msg(|m| m.set_mouse_event(Default::default())),
+                    Some("mouse_event"),
+                ),
+                (
+                    msg(|m| m.set_screenshot_request(Default::default())),
+                    Some("screenshot_request"),
+                ),
+                (
+                    misc_msg(|m| m.set_switch_display(Default::default())),
+                    Some("misc.switch_display"),
+                ),
+                (
+                    misc_msg(|m| m.set_capture_displays(Default::default())),
+                    Some("misc.capture_displays"),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn remote_app_accepts_desktop_but_not_other_session_types() {
+        let request = || msg(|m| m.mut_remote_app().set_list(true));
+        assert_scopes(AuthConnType::Remote, [(request(), None)]);
+        for kind in [
+            AuthConnType::FileTransfer,
+            AuthConnType::Terminal,
+            AuthConnType::ViewCamera,
+            AuthConnType::PortForward,
+        ] {
+            assert_scopes(kind, [(request(), Some("remote_app"))]);
         }
     }
 

@@ -15,6 +15,7 @@ import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
+import 'remote_app.dart';
 import 'dart:math' as math;
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
@@ -577,6 +578,8 @@ abstract class BasePeerCard extends StatelessWidget {
       BuildContext context) async {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
+      if (_supportsRemoteApps)
+        _connectCommonAction(context, translate('Remote apps'), remoteApp: true),
       _transferFileAction(context),
       if (!isViewCameraMenuHidden()) _viewCameraAction(context),
       if (!isTerminalMenuHidden()) _terminalAction(context),
@@ -605,9 +608,17 @@ abstract class BasePeerCard extends StatelessWidget {
     return menuItems;
   }
 
+  bool get _supportsRemoteApps =>
+      !isWeb &&
+      ((isWindows &&
+              (peer.platform.isEmpty || peer.platform == kPeerPlatformMacOS)) ||
+          (isMacOS &&
+              (peer.platform.isEmpty || peer.platform == kPeerPlatformWindows)));
+
   MenuEntryButton<String> _connectCommonAction(
     BuildContext context,
     String title, {
+    bool remoteApp = false,
     bool isFileTransfer = false,
     bool isViewCamera = false,
     bool isTcpTunneling = false,
@@ -626,6 +637,7 @@ abstract class BasePeerCard extends StatelessWidget {
           context,
           peer,
           tab,
+          remoteApp: remoteApp,
           isFileTransfer: isFileTransfer,
           isViewCamera: isViewCamera,
           isTcpTunneling: isTcpTunneling,
@@ -668,6 +680,9 @@ abstract class BasePeerCard extends StatelessWidget {
       padding: menuPadding,
       entries: [
         action('Connect'),
+        if (_supportsRemoteApps)
+          _connectCommonAction(context, translate('Remote apps'),
+              remoteApp: true, loginMethod: 'request-approval'),
         action('Transfer file', isFileTransfer: true),
         if (!isViewCameraMenuHidden()) action('View camera', isViewCamera: true),
         if (!isTerminalMenuHidden()) action('Terminal', isTerminal: true),
@@ -1573,7 +1588,8 @@ class TagPainter extends CustomPainter {
 }
 
 void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
-    {bool isFileTransfer = false,
+    {bool remoteApp = false,
+    bool isFileTransfer = false,
     bool isViewCamera = false,
     bool isTcpTunneling = false,
     bool isRDP = false,
@@ -1604,6 +1620,13 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
         }
       }
     }
+  }
+  if (remoteApp) {
+    await RemoteAppSession.connect(peer.id,
+        password: password,
+        shared: isSharedPassword,
+        approval: loginMethod == 'request-approval');
+    return;
   }
   connect(context, peer.id,
       loginMethod: loginMethod,

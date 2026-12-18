@@ -1,5 +1,7 @@
 #[cfg(any(test, not(target_os = "linux")))]
 mod audio_resampler;
+#[cfg(all(feature = "flutter", any(target_os = "macos", windows)))]
+mod remote_app;
 mod keyboard;
 /// cbindgen:ignore
 pub mod platform;

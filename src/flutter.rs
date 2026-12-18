@@ -1380,6 +1380,9 @@ pub fn session_add(
         login_method,
     );
 
+    if session.lc.read().unwrap().remote_app_only() && conn_type != ConnType::DEFAULT_CONN {
+        bail!("Invalid RemoteApp session");
+    }
     let session = Arc::new(session.clone());
     sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
 
@@ -1430,7 +1433,16 @@ pub fn session_start_(
             let session = (*session).clone();
             std::thread::spawn(move || {
                 let round = session.connection_round_state.lock().unwrap().new_round();
+                let app_ui = session
+                    .lc
+                    .read()
+                    .unwrap()
+                    .remote_app_only()
+                    .then(|| session.ui_handler.clone());
                 io_loop(session, round);
+                if let Some(ui) = app_ui {
+                    ui.push_event::<&str>("close_connection", &[], &[]);
+                }
             });
         }
         Ok(())
@@ -2116,6 +2128,7 @@ pub mod sessions {
         if !LocalConfig::get_bool_option(
             keys::OPTION_ALLOW_CLOSE_OTHER_CONNECTIONS_ON_REMOTE_DESKTOP_WINDOW_CLOSE,
         ) || !desktop.is_default()
+            || desktop.lc.read().unwrap().remote_app_only()
         {
             return;
         }
@@ -2307,10 +2320,16 @@ pub mod sessions {
 
     #[inline]
     pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
+        // Reuse the default rendezvous transport, never the desktop's UI handlers or socket.
+        let key = if session.lc.read().unwrap().remote_app_only() {
+            format!("remote-app:{session_id}")
+        } else {
+            session.get_id()
+        };
         SESSIONS
             .write()
             .unwrap()
-            .entry((session.get_id(), conn_type))
+            .entry((key, conn_type))
             .or_insert(session)
             .ui_handler
             .session_handlers
@@ -2388,6 +2407,33 @@ pub mod sessions {
     mod tests {
         use super::*;
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
+
+        #[test]
+        fn remote_app_and_desktop_for_same_peer_close_independently() {
+            let id = "remote-app-session-test";
+            let kind = ConnType::DEFAULT_CONN;
+            let desktop = SessionID::new_v4();
+            let app = SessionID::new_v4();
+            for (sid, method) in [(desktop, ""), (app, "remote-app")] {
+                let session = FlutterSession::default();
+                session.lc.write().unwrap().initialize(
+                    id.into(),
+                    kind,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    method,
+                );
+                insert_session(sid, kind, session);
+            }
+            assert_eq!(get_session_count(id.to_owned(), kind), 1);
+            let removed = remove_session_by_session_id(&app).unwrap();
+            assert!(removed.lc.read().unwrap().remote_app_only());
+            assert!(get_session_by_session_id(&desktop).is_some());
+            assert!(remove_session_by_session_id(&desktop).is_some());
+        }
 
         #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {

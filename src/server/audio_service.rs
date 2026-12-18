@@ -629,12 +629,35 @@ fn create_format_msg(sample_rate: u32, channels: u16) -> Message {
 // MAX_AUDIO_ZERO_COUNT=800 is similar as Gate Attack Time 3~5s(Linux) || 6~8s(Windows)
 const MAX_AUDIO_ZERO_COUNT: u16 = 800;
 
-struct AudioEncoder {
+pub(crate) struct AudioEncoder {
     encoder: Encoder,
     zero_count: u16,
 }
 
 impl AudioEncoder {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "macos")))]
+    pub(crate) fn application() -> ResultType<Self> {
+        Ok(Self::new(Encoder::new(
+            48000,
+            Stereo,
+            magnum_opus::Application::LowDelay,
+        )?))
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "macos")))]
+    pub(crate) fn application_frame(&mut self, samples: &[f32]) -> ResultType<Option<AudioFrame>> {
+        if samples.len() != AUDIO_DATA_SIZE_U8 / 4 || !self.should_encode(samples) {
+            return Ok(None);
+        }
+        Ok(Some(AudioFrame {
+            data: self
+                .encoder
+                .encode_vec_float(samples, samples.len() * 6)?
+                .into(),
+            ..Default::default()
+        }))
+    }
+
     fn new(encoder: Encoder) -> Self {
         Self {
             encoder,

@@ -76,6 +76,7 @@ message LoginRequest {
     PortForward port_forward = 8;
     ViewCamera view_camera = 15;
     Terminal terminal = 16;
+    bool remote_app_only = 20;
   }
   bool video_ack_required = 9;
   uint64 session_id = 10;
@@ -137,6 +138,7 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  bool remote_app_only = 14;
 }
 
 message WindowsSession {  
@@ -333,6 +335,8 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  // An older peer would interpret an unknown LoginRequest variant as desktop.
+  bool supports_remote_app_only = 3;
 }
 
 enum ClipboardFormat {
@@ -1002,6 +1006,85 @@ message PortForwardChannel {
   }
 }
 
+message AppWindow {
+  uint32 id = 1;
+  string title = 2;
+}
+
+message InstalledApp {
+  fixed64 token = 1; // Opaque, valid only for the current session and catalog.
+  string name = 2;
+  bool running = 3;
+  bytes icon_bgra = 4; // Optional 24x24 premultiplied BGRA.
+}
+
+message AppCatalog {
+  repeated AppWindow windows = 1;
+  repeated InstalledApp apps = 2;
+}
+
+message AppInput {
+  enum Kind {
+    FOCUS = 0;
+    BLUR = 1;
+    MOVE = 2;
+    DOWN = 3;
+    UP = 4;
+    SCROLL = 5;
+    KEY_DOWN = 6;
+    KEY_UP = 7;
+    HORIZONTAL_SCROLL = 8;
+    RESIZE = 9;
+    TEXT = 10;
+  }
+  Kind kind = 1;
+  // Pointer coordinates are normalized to 0..65535. RESIZE carries width and height in Mac points.
+  uint32 x = 2;
+  uint32 y = 3;
+  sint32 code = 4;
+  uint32 modifiers = 5;
+  string text = 6;
+}
+
+message AppGeometry {
+  uint32 width_points = 1;
+  uint32 height_points = 2;
+  string title = 3;
+}
+
+// Negotiated through platform_additions.remote_app. IDs are scoped to one
+// authenticated desktop connection and never share the monitor index space.
+message RemoteApp {
+  uint32 stream = 1;
+  uint32 surface = 2; // 0 is the root, nonzero is an owned popup
+  uint64 serial = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  // Popup rectangle in thousandths of the root's dimensions, may extend outside.
+  sint32 left = 6;
+  sint32 top = 7;
+  uint32 extent_x = 8;
+  uint32 extent_y = 9;
+  bool include_apps = 19; // Opt in on List, only in app-only sessions.
+  SupportedDecoding decoding = 21; // List, only decoders usable with this renderer.
+  bool local_pacing = 22; // The native sender signals fetch on dequeue.
+  bool include_audio = 25; // List, opt in only for application-only connections.
+  oneof union {
+    bool list = 10;
+    AppCatalog catalog = 11;
+    uint32 open = 12;
+    string closed = 13;
+    VideoFrame video = 14;
+    bytes overlay = 15; // zstd compressed premultiplied BGRA
+    bool removed = 16;
+    AppInput input = 17;
+    bool ack = 18; // False requests a VP9 fallback for this window.
+    fixed64 launch = 20; // Reply with Catalog (matching windows) or Closed on this stream.
+    AppGeometry geometry = 23;
+    AudioFrame audio = 24; // 10 ms stereo Opus at 48 kHz, keyed by owning stream.
+  }
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1037,5 +1120,6 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    RemoteApp remote_app = 35;
   }
 }
