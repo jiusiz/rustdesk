@@ -6,10 +6,11 @@ use crate::server::{
     Sender,
 };
 use base::message_proto::{
-    AppCatalog, AppGeometry, AppWindow, InstalledApp, LoginRequest, RemoteApp, SupportedDecoding,
+    AppCatalog, AppGeometry, AppWindow, InstalledApp, LoginRequest, OptionMessage, RemoteApp,
+    SupportedDecoding,
 };
 #[cfg(any(windows, test))]
-use hbb_common::tokio::{sync::OnceCell, task::spawn_blocking};
+use hbb_common::tokio::sync::OnceCell;
 use hbb_common::{anyhow::anyhow, log, tokio::time::Instant, ResultType};
 #[cfg(feature = "hwcodec")]
 use scrap::codec::{EncoderApi, EncoderCfg};
@@ -24,6 +25,13 @@ use std::{
     },
     time::Duration,
 };
+
+#[cfg(any(windows, test))]
+mod session;
+#[cfg(windows)]
+mod worker;
+#[cfg(windows)]
+pub(crate) use worker::worker_main;
 
 type Handle = *mut c_void;
 type AddWindow = extern "C" fn(Handle, u32, *const c_char);
@@ -87,20 +95,20 @@ extern "C" {
 #[cfg(windows)]
 unsafe fn ra_launch(context: Handle, token: u64) -> bool {
     extern "C" fn start(path: *const u16, len: usize) -> bool {
-        use crate::platform::windows::{is_elevated, is_root, run_exe_in_cur_session};
+        use crate::platform::windows::{is_elevated, is_root, run_exe_direct};
 
-        // A service delegates to the logged-in user. An elevated portable
-        // process must never launch a Start menu entry with its own token.
+        // Never launch a Start menu entry with a privileged token.
         if path.is_null()
             || !(1..=255).contains(&len)
-            || (!is_root() && !matches!(is_elevated(None), Ok(false)))
+            || is_root()
+            || !matches!(is_elevated(None), Ok(false))
         {
             return false;
         }
         let Ok(path) = String::from_utf16(unsafe { std::slice::from_raw_parts(path, len) }) else {
             return false;
         };
-        !path.contains(['"', '\0']) && run_exe_in_cur_session(&path, Vec::new(), true).is_ok()
+        !path.contains(['"', '\0']) && run_exe_direct(&path, Vec::new(), true).is_ok()
     }
     launch_from_catalog(context, token, start)
 }
@@ -110,9 +118,9 @@ pub fn available() -> bool {
     unsafe { ra_available() }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, serde_derive::Serialize, serde_derive::Deserialize)]
 struct CaptureProbe {
     tid: u32,
     init: i32,
@@ -124,20 +132,41 @@ struct CaptureProbe {
     item_factory: i32,
 }
 
-#[cfg(windows)]
-fn probe_windows_capture() -> bool {
-    use crate::platform::windows::{get_current_process_session_id, is_root};
+#[cfg(any(windows, test))]
+#[derive(serde_derive::Serialize, serde_derive::Deserialize)]
+struct ProbeReport {
+    session: Option<u32>,
+    local_system: bool,
+    probe: CaptureProbe,
+    available: bool,
+}
 
+#[cfg(windows)]
+fn probe_windows_capture() -> ProbeReport {
+    let local_system = crate::platform::is_root();
     let mut probe = CaptureProbe::default();
-    let available = unsafe { ra_probe_capture(&mut probe) };
+    let available = !local_system && unsafe { ra_probe_capture(&mut probe) };
+    ProbeReport {
+        session: crate::platform::get_current_process_session_id(),
+        local_system,
+        probe,
+        available,
+    }
+}
+
+#[cfg(windows)]
+fn report_probe(pid: u32, report: ProbeReport) -> bool {
+    let ProbeReport {
+        session,
+        local_system,
+        probe,
+        available,
+    } = report;
     let details = format!(
-        "RemoteApp WGC probe pid={} tid={} session={:?} local_system={} \
+        "RemoteApp WGC probe pid={pid} tid={} session={session:?} local_system={local_system} \
          init=0x{:08X} session_name=0x{:08X} session_factory=0x{:08X} \
          check=0x{:08X} supported={} item_name=0x{:08X} item_factory=0x{:08X} available={available}",
-        std::process::id(),
         probe.tid,
-        get_current_process_session_id(),
-        is_root(),
         probe.init,
         probe.session_name,
         probe.session_factory,
@@ -147,7 +176,7 @@ fn probe_windows_capture() -> bool {
         probe.item_factory,
     );
     if available {
-        log::info!("{details}");
+        hbb_common::throttled_log!(Duration::from_secs(5), info, "{details}");
     } else {
         hbb_common::throttled_log!(Duration::from_secs(5), warn, "{details}");
     }
@@ -155,18 +184,21 @@ fn probe_windows_capture() -> bool {
 }
 
 #[cfg(any(windows, test))]
-async fn capture_available(supported: &OnceCell<()>, probe: fn() -> bool) -> bool {
+async fn capture_available<F>(supported: &OnceCell<()>, probe: impl FnOnce() -> F) -> bool
+where
+    F: std::future::Future<Output = ResultType<bool>>,
+{
     // A failed WinRT probe must leave the next connection free to try again.
     supported
         .get_or_try_init(|| async {
-            match spawn_blocking(probe).await {
+            match probe().await {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(()),
                 Err(err) => {
                     hbb_common::throttled_log!(
                         Duration::from_secs(5),
                         warn,
-                        "RemoteApp WGC probe worker failed: {err}"
+                        "RemoteApp WGC probe worker failed: {err:#}"
                     );
                     Err(())
                 }
@@ -179,7 +211,15 @@ async fn capture_available(supported: &OnceCell<()>, probe: fn() -> bool) -> boo
 #[cfg(windows)]
 pub async fn windows_available() -> bool {
     static SUPPORTED: OnceCell<()> = OnceCell::const_new();
-    capture_available(&SUPPORTED, probe_windows_capture).await
+    capture_available(&SUPPORTED, || async {
+        if crate::platform::is_root() {
+            worker::probe().await
+        } else {
+            let report = hbb_common::tokio::task::spawn_blocking(probe_windows_capture).await?;
+            Ok(report_probe(std::process::id(), report))
+        }
+    })
+    .await
 }
 
 struct Capture(Handle);
@@ -382,13 +422,12 @@ impl VideoSettings {
     }
 }
 
-fn session_qos(login: &LoginRequest) -> VideoQoS {
+fn session_qos(options: &OptionMessage) -> VideoQoS {
     // This QoS instance has exactly one subscriber. Never register a monitor.
     let mut qos = VideoQoS::default();
     qos.on_connection_open(0);
     qos.new_display("app".into());
     qos.set_support_changing_quality("app", true);
-    let options = &login.option;
     let quality = options.image_quality.value();
     if quality > 0 || options.custom_image_quality > 0 {
         qos.user_image_quality(
@@ -714,6 +753,10 @@ impl Window {
     }
 }
 
+#[cfg_attr(
+    any(windows, test),
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
 enum Feedback {
     Fetched(u32, u32, u64),
     Delay(u32),
@@ -722,9 +765,17 @@ enum Feedback {
     AudioFetched(u32),
 }
 
+enum Route {
+    Local {
+        feedback: mpsc::Sender<Feedback>,
+        commands: SyncSender<RemoteApp>,
+    },
+    #[cfg(windows)]
+    User(worker::Bridge),
+}
+
 pub struct Host {
-    feedback: mpsc::Sender<Feedback>,
-    commands: SyncSender<RemoteApp>,
+    route: Route,
     running: Arc<AtomicBool>,
 }
 
@@ -735,45 +786,77 @@ impl Drop for Host {
 }
 
 impl Host {
-    pub fn audio_permission(&self, enabled: bool) {
-        if self
-            .feedback
-            .send(Feedback::AudioPermission(enabled))
-            .is_err()
-        {
-            log::trace!("RemoteApp capture ended");
+    fn start(tx: &Sender, login: &LoginRequest) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        if crate::platform::is_root() {
+            let running = Arc::new(AtomicBool::new(true));
+            let bridge = worker::Bridge::start(tx.clone(), login, running.clone());
+            return Ok(Self {
+                route: Route::User(bridge),
+                running,
+            });
+        }
+        Self::local(tx, session_qos(&login.option))
+    }
+
+    fn local(tx: &Sender, qos: VideoQoS) -> std::io::Result<Self> {
+        let (commands, rx) = mpsc::sync_channel(128);
+        let (feedback, events) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let alive = running.clone();
+        let sender = tx.clone();
+        std::thread::Builder::new()
+            .name("app-capture".into())
+            .spawn(move || {
+                run(rx, sender, &alive, events, qos);
+                alive.store(false, Ordering::Release);
+            })?;
+        Ok(Self {
+            route: Route::Local { commands, feedback },
+            running,
+        })
+    }
+
+    fn command(&self, app: RemoteApp) -> bool {
+        match &self.route {
+            Route::Local { commands, .. } => commands.try_send(app).is_ok(),
+            #[cfg(windows)]
+            Route::User(bridge) => bridge.command(app),
         }
     }
 
-    pub fn fetched(&self, app: &RemoteApp) {
-        if app.has_audio()
-            && self
-                .feedback
-                .send(Feedback::AudioFetched(app.stream))
-                .is_err()
-        {
-            log::trace!("RemoteApp audio ended");
+    fn feedback(&self, event: Feedback) {
+        match &self.route {
+            Route::Local { feedback, .. } => {
+                if feedback.send(event).is_err() {
+                    log::trace!("RemoteApp capture ended");
+                }
+            }
+            #[cfg(windows)]
+            Route::User(bridge) => bridge.feedback(event, &self.running),
         }
-        if app.local_pacing
-            && app.serial != 0
-            && self
-                .feedback
-                .send(Feedback::Fetched(app.stream, app.surface, app.serial))
-                .is_err()
-        {
-            log::trace!("RemoteApp capture ended");
+    }
+
+    pub fn audio_permission(&self, enabled: bool) {
+        self.feedback(Feedback::AudioPermission(enabled));
+    }
+
+    pub fn fetched(&self, app: &RemoteApp) {
+        if app.has_audio() {
+            self.feedback(Feedback::AudioFetched(app.stream));
+        }
+        if app.local_pacing && app.serial != 0 {
+            self.feedback(Feedback::Fetched(app.stream, app.surface, app.serial));
         }
     }
 
     pub fn delay(&self, ms: u32) {
-        if self.feedback.send(Feedback::Delay(ms)).is_err() {
-            log::trace!("RemoteApp capture ended");
-        }
+        self.feedback(Feedback::Delay(ms));
     }
 
     pub fn outstanding(&self, elapsed: u128) {
-        if elapsed > 2000 && self.feedback.send(Feedback::Outstanding(elapsed)).is_err() {
-            log::trace!("RemoteApp capture ended");
+        if elapsed > 2000 {
+            self.feedback(Feedback::Outstanding(elapsed));
         }
     }
 
@@ -808,31 +891,17 @@ impl Host {
             if !app.list() {
                 return;
             }
-            let (commands, rx) = mpsc::sync_channel(128);
-            let running = Arc::new(AtomicBool::new(true));
-            let alive = running.clone();
-            let sender = tx.clone();
-            let (feedback, events) = mpsc::channel();
-            let qos = session_qos(login);
-            if let Err(e) = std::thread::Builder::new()
-                .name("app-capture".into())
-                .spawn(move || {
-                    run(rx, sender, &alive, events, qos);
-                    alive.store(false, Ordering::Release);
-                })
-            {
-                log::trace!("RemoteApp worker: {e}");
-                send(tx, packet(0, Union::Closed("Capture unavailable".into())));
-                return;
+            match Self::start(tx, login) {
+                Ok(host) => *slot = Some(host),
+                Err(e) => {
+                    log::trace!("RemoteApp worker: {e}");
+                    send(tx, packet(0, Union::Closed("Capture unavailable".into())));
+                    return;
+                }
             }
-            *slot = Some(Self {
-                commands,
-                running,
-                feedback,
-            });
         }
         if let Some(host) = slot {
-            if host.commands.try_send(app).is_err() {
+            if !host.command(app) {
                 *slot = None;
                 send(tx, packet(0, Union::Closed("Capture interrupted".into())));
             }
@@ -860,6 +929,13 @@ fn run(
     feedback: mpsc::Receiver<Feedback>,
     mut qos: VideoQoS,
 ) {
+    #[cfg(all(windows, feature = "hwcodec"))]
+    if std::env::args().nth(1).as_deref() == Some("--remote-app-worker") {
+        // Use the same server capability discovery as the installed desktop client.
+        if let Err(err) = crate::ipc::get_hwcodec_config_from_server() {
+            log::trace!("RemoteApp hardware codec configuration unavailable: {err}");
+        }
+    }
     let ctx = Capture(unsafe { ra_create() });
     if ctx.0.is_null() {
         send(
@@ -1126,9 +1202,9 @@ mod tests {
     #[tokio::test]
     async fn remote_app_retries_failed_capture_probes_and_reuses_success() {
         let supported = OnceCell::new();
-        assert!(!capture_available(&supported, || false).await);
-        assert!(capture_available(&supported, || true).await);
-        assert!(capture_available(&supported, || false).await);
+        assert!(!capture_available(&supported, || async { Ok(false) }).await);
+        assert!(capture_available(&supported, || async { Ok(true) }).await);
+        assert!(capture_available(&supported, || async { Ok(false) }).await);
     }
 
     #[cfg(target_os = "macos")]
@@ -1170,8 +1246,10 @@ mod tests {
         let (tx, _receiver) = hbb_common::tokio::sync::mpsc::unbounded_channel();
         let (commands, requests) = mpsc::sync_channel(4);
         let mut host = Some(Host {
-            feedback: mpsc::channel().0,
-            commands,
+            route: Route::Local {
+                feedback: mpsc::channel().0,
+                commands,
+            },
             running: Arc::new(AtomicBool::new(true)),
         });
         let mut login = LoginRequest::new();

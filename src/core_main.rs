@@ -192,6 +192,13 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
     }
     hbb_common::init_log(false, &log_name);
+    #[cfg(all(windows, feature = "flutter"))]
+    if args.first().is_some_and(|arg| arg == "--remote-app-worker") {
+        if let Err(err) = crate::remote_app::host::worker_main(&args[1..]) {
+            log::error!("RemoteApp worker: {err:#}");
+        }
+        return None;
+    }
 
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]

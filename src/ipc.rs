@@ -9,6 +9,8 @@ pub(crate) mod unix_credentials;
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]
 mod ipc_windows;
+#[cfg(all(windows, feature = "flutter"))]
+pub(crate) use ipc_windows::{connect_session_helper, session_helper_listener};
 #[cfg(windows)]
 #[path = "ipc/portable.rs"]
 pub(crate) mod portable;

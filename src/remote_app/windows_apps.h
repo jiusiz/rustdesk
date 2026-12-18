@@ -119,22 +119,13 @@ struct Scan {
             eachWindow([&](HWND w) {
                 if (mainWindow(w)) running.push_back(executable(process(w)));
             });
-            // Resolve the logged-in user's Programs folder also when RustDesk is a service.
-            HANDLE shell = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process(GetShellWindow()));
-            HANDLE user = nullptr;
-            if (shell) {
-                OpenProcessToken(shell, TOKEN_QUERY | TOKEN_IMPERSONATE, &user);
-                CloseHandle(shell);
-            }
             for (auto &id : {FOLDERID_Programs, FOLDERID_CommonPrograms}) {
                 PWSTR path = nullptr;
-                HANDLE token = IsEqualGUID(id, FOLDERID_Programs) ? user : nullptr;
-                if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, token, &path))) {
+                if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &path))) {
                     if (path && GetDriveTypeW(std::wstring(path, 3).c_str()) == DRIVE_FIXED) folder(path, 0);
                     CoTaskMemFree(path);
                 }
             }
-            if (user) CloseHandle(user);
             CoUninitialize();
         }
         finished = true;

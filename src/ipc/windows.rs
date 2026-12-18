@@ -80,6 +80,38 @@ fn open_pipe(path: &str) -> io::Result<ConnectionClient> {
     unsafe { ConnectionClient::from_raw_handle(file.into_raw_handle()) }
 }
 
+// The user can exchange data with this instance, never create another instance.
+#[cfg(feature = "flutter")]
+pub(crate) fn session_helper_listener(
+    path: String,
+    user: crate::server::terminal_helper::UserToken,
+) -> ResultType<parity_tokio_ipc::Incoming> {
+    let mut sid = crate::server::terminal_helper::get_user_sid_from_token(user)?;
+    let user = sid_string(PSID(sid.as_mut_ptr().cast()))?;
+    let mut endpoint = parity_tokio_ipc::Endpoint::new(path);
+    endpoint.set_security_attributes(SecurityAttributes::from_sddl(&format!(
+        "O:SYD:P(A;;GA;;;SY)(A;;0x{CLIENT_ACCESS:x};;;{user})"
+    ))?);
+    Ok(endpoint.incoming()?)
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn connect_session_helper(path: &str, parent: u32) -> ResultType<ConnectionClient> {
+    let client = open_pipe(path)?;
+    ensure_server(&client, true)?;
+    let pipe = HANDLE(client.as_raw_handle());
+    let mut pid = 0;
+    let mut session = 0;
+    unsafe {
+        GetNamedPipeServerProcessId(pipe, &mut pid)?;
+        GetNamedPipeServerSessionId(pipe, &mut session)?;
+    }
+    if pid != parent || platform::get_current_process_session_id() != Some(session) {
+        bail!("Unexpected session helper launcher");
+    }
+    Ok(client)
+}
+
 /// Authenticates a main/service pipe before exposing it for application data.
 /// All accepted pipes need a restricted DACL. Service pipes require SYSTEM
 /// ownership; main IPC also accepts same-user servers with a matching session
