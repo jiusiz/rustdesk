@@ -57,7 +57,7 @@ extern "C" {
         side: u32,
         running: bool,
     );
-    fn ra_win_auto(id: u32, title: *const u16);
+    fn ra_win_auto(id: u32, title: *const u16, #[cfg(windows)] token: u64);
     fn ra_win_show();
     fn ra_win_fill();
     fn ra_win_geometry(stream: u32, width: u32, height: u32, title: *const u16);
@@ -208,7 +208,8 @@ fn list_request<T: InvokeUiSession>(session: &Session<T>) -> RemoteApp {
     let mut request = packet(0, Union::List(true));
     let lc = session.lc.read().unwrap();
     request.include_apps = lc.remote_app_only();
-    request.grid_catalog = request.include_apps;
+    // A Windows taskbar icon also needs the window metadata in desktop sessions.
+    request.grid_catalog = request.include_apps || cfg!(windows);
     request.include_audio = request.include_apps && !lc.disable_audio.v;
     // Both native window renderers expect BGRA in system memory.
     request.decoding = Some(Decoder::supported_decodings(
@@ -462,7 +463,7 @@ fn run<T: InvokeUiSession>(
     let mut next = 0u32;
     let mut pending = None;
     let send = |app| tx.send(Data::Message(message(app))).is_ok();
-    let restore_picker = |windows: &HashMap<u32, Window>, pending: Option<u32>| {
+    let restore_picker = |windows: &HashMap<u32, Window>, pending: Option<(u32, u64)>| {
         if standalone && windows.is_empty() && pending.is_none() {
             unsafe { ra_win_show() };
             return send(list_request(session));
@@ -512,7 +513,7 @@ fn run<T: InvokeUiSession>(
                         if !send(packet(next, Union::Launch(token))) {
                             break 'session;
                         }
-                        pending = Some(next);
+                        pending = Some((next, token));
                         notice("Waiting for the app...  |  Esc cancel");
                         continue;
                     }
@@ -546,7 +547,7 @@ fn run<T: InvokeUiSession>(
                     }
                 }
                 10 => {
-                    if let Some(request) = pending.take() {
+                    if let Some((request, _)) = pending.take() {
                         if !send(packet(request, Union::Closed(String::new()))) {
                             break 'session;
                         }
@@ -611,14 +612,21 @@ fn run<T: InvokeUiSession>(
             Err(mpsc::error::TryRecvError::Disconnected) => break,
         };
         let id = app.stream;
+        let pending_id = pending.map(|(request, _)| request);
         match &app.union {
-            Some(Union::Catalog(catalog)) if id == 0 || pending == Some(id) => {
+            Some(Union::Catalog(catalog)) if id == 0 || pending_id == Some(id) => {
                 let launched = id != 0;
                 if launched {
-                    pending = None;
-                    if let [w] = catalog.windows.as_slice() {
+                    if let (Some((_, _token)), [w]) = (pending.take(), catalog.windows.as_slice()) {
                         notice("Open an app or window  |  F5 refresh");
-                        unsafe { ra_win_auto(w.id, wide(&w.title).as_ptr()) };
+                        unsafe {
+                            ra_win_auto(
+                                w.id,
+                                wide(&w.title).as_ptr(),
+                                #[cfg(windows)]
+                                _token,
+                            )
+                        };
                         continue;
                     }
                 }
@@ -633,7 +641,7 @@ fn run<T: InvokeUiSession>(
                 });
                 fill_picker(catalog, standalone && !launched);
             }
-            Some(Union::Closed(reason)) if pending == Some(id) => {
+            Some(Union::Closed(reason)) if pending_id == Some(id) => {
                 pending = None;
                 notice(reason);
             }
@@ -827,6 +835,48 @@ mod tests {
 
     #[cfg(windows)]
     use base::config::keys::OPTION_SWAP_ALT_META;
+
+    #[cfg(windows)]
+    #[test]
+    fn taskbar_shows_the_picker_and_the_remote_window_title_and_icons() {
+        use winapi::um::winuser::{FindWindowW, SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON};
+
+        let label = wide("Editor");
+        let name = label.as_ptr();
+        let title = wide(&format!("Editor — document {}", std::process::id()));
+        let updated = wide(&format!("Editor — renamed {}", std::process::id()));
+        let icon = [0u8, 64, 255, 255].repeat(48 * 48);
+        unsafe {
+            assert!(ra_win_begin(name, name, name, name, true));
+            let picker = FindWindowW(
+                wide("RustDesk.RemoteApp.Picker.1").as_ptr(),
+                wide("RemoteApp").as_ptr(),
+            );
+            ra_win_choice(7, 0, name, title.as_ptr(), icon.as_ptr(), 48, true);
+            let opened = ra_win_open(1, 7);
+            let class = wide("RustDesk.RemoteApp.1");
+            let window = FindWindowW(class.as_ptr(), title.as_ptr());
+            ra_win_geometry(1, 800, 600, updated.as_ptr());
+            let renamed = FindWindowW(class.as_ptr(), updated.as_ptr());
+            let icons = !window.is_null()
+                && [ICON_BIG, ICON_SMALL]
+                    .iter()
+                    .all(|&size| SendMessageW(window, WM_GETICON, size as _, 0) != 0);
+            // An auto-launched window belongs to the selected app, even if names collide.
+            ra_win_choice(0, 2, name, name, std::ptr::null(), 0, false);
+            ra_win_choice(0, u64::MAX, name, name, icon.as_ptr(), 48, false);
+            ra_win_auto(8, title.as_ptr(), u64::MAX);
+            let launched = ra_win_open(2, 8);
+            let second = FindWindowW(class.as_ptr(), title.as_ptr());
+            let launched_icon =
+                !second.is_null() && SendMessageW(second, WM_GETICON, ICON_BIG as _, 0) != 0;
+            ra_win_end();
+            assert!(!picker.is_null());
+            assert!(opened && icons);
+            assert_eq!(window, renamed);
+            assert!(launched && launched_icon);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

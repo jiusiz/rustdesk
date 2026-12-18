@@ -6,6 +6,10 @@
 #include <commctrl.h>
 #include <imm.h>
 #include <d2d1.h>
+#include <shellapi.h>
+#include <propsys.h>
+#include <propkey.h>
+#include "../../flutter/windows/runner/resource.h"
 #include <algorithm>
 #include <cstdint>
 #include <deque>
@@ -35,6 +39,7 @@ struct QueuedInput : Input {
 struct Surface {
     uint32_t stream = 0, id = 0;
     HWND hwnd = nullptr;
+    HICON icon = nullptr;
     int width = 0, height = 0;
     RECT bounds = {};
     int pointsW = 0, pointsH = 0, wheel = 0, horizontal = 0;
@@ -52,6 +57,7 @@ struct Surface {
     ~Surface() {
         resetTarget();
         if (hwnd) DestroyWindow(hwnd);
+        if (icon) DestroyIcon(icon);
     }
     SIZE contentSize() const {
         // At 1x the Mac pads odd dimensions for video. Retina pixels and
@@ -81,6 +87,11 @@ struct Choice {
     std::vector<uint8_t> icon;
 };
 
+struct WindowChoice {
+    std::wstring title;
+    uint64_t launchToken = 0;
+};
+
 struct Desktop {
     ID2D1Factory *factory = nullptr;
     HWND picker = nullptr, search = nullptr;
@@ -91,6 +102,7 @@ struct Desktop {
     std::wstring notice, searchLabel;
     int selected = 0, hover = -1;
     bool standalone = false;
+    bool comInitialized = false;
     int dip(int value) const { return MulDiv(value, dpi, 96); }
     std::vector<Choice> choices;
     std::wstring windowLabel, runningLabel, installedLabel;
@@ -98,7 +110,7 @@ struct Desktop {
     std::deque<QueuedInput> events;
     std::wstring text, swapLabel, controlLabel, translateLabel;
     bool swap = false, control = false, translate = false;
-    std::map<uint32_t, std::wstring> names;
+    std::map<uint32_t, WindowChoice> names;
     bool overflow = false;
     void enqueue(Input e, std::wstring text = {}) {
         if (e.kind == 2 && !events.empty()) {
@@ -114,6 +126,48 @@ struct Desktop {
 };
 
 thread_local Desktop desk;
+
+// A projection has no local shortcut to relaunch. Give each top-level window
+// its own taskbar button without changing the Flutter process's AppUserModelID.
+void taskbarIdentity(HWND hwnd, const wchar_t *id) {
+    IPropertyStore *store = nullptr;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store)))) return;
+    PROPVARIANT pin{}, app{};
+    if (id) {
+        pin.vt = VT_BOOL;
+        pin.boolVal = VARIANT_TRUE;
+        app.vt = VT_LPWSTR;
+        app.pwszVal = const_cast<wchar_t *>(id);
+    }
+    store->SetValue(PKEY_AppUserModel_PreventPinning, pin);
+    store->SetValue(PKEY_AppUserModel_ID, app);
+    store->Release();
+}
+
+HICON windowIcon(const Choice &choice) {
+    int side = choice.side;
+    if (!side) return nullptr;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = side;
+    info.bmiHeader.biHeight = -side;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *pixels = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!color) return nullptr;
+    std::copy(choice.icon.begin(), choice.icon.end(), static_cast<uint8_t *>(pixels));
+    // The 32-bit BGRA bitmap already contains the alpha channel.
+    uint8_t mask[48 * 48 / 8]{};
+    ICONINFO icon{};
+    icon.fIcon = TRUE;
+    icon.hbmColor = color;
+    icon.hbmMask = CreateBitmap(side, side, 1, 1, mask);
+    HICON result = icon.hbmMask ? CreateIconIndirect(&icon) : nullptr;
+    if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    DeleteObject(color);
+    return result;
+}
 
 RECT popup_rect(const Surface &view) {
     auto &root = *desk.views.at({view.stream, 0});
@@ -595,6 +649,8 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (view) view->hwnd = hwnd;
     }
     auto view = reinterpret_cast<Surface *>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+    if (msg == WM_DESTROY && (hwnd == desk.picker || (view && !view->id)))
+        taskbarIdentity(hwnd, nullptr);
     if (!view) return hwnd == desk.picker ? pickerMessage(hwnd, msg, wp, lp)
                                           : DefWindowProc(hwnd, msg, wp, lp);
     Input e{view->stream, view->id};
@@ -838,7 +894,7 @@ extern "C" void ra_win_geometry(uint32_t stream, uint32_t width, uint32_t height
     auto it = desk.views.find({stream, 0});
     if (it == desk.views.end()) return;
     auto &view = *it->second;
-    SetWindowText(view.hwnd, (std::wstring(L"RustDesk  |  ") + title).c_str());
+    if (*title) SetWindowText(view.hwnd, title);
     if (view.pointsW == (int)width && view.pointsH == (int)height) return;
     view.pointsW = width;
     view.pointsH = height;
@@ -852,6 +908,7 @@ extern "C" bool ra_win_begin(const wchar_t *search, const wchar_t *window,
     auto setContext = reinterpret_cast<SetContext>(
         GetProcAddress(GetModuleHandle(L"user32"), "SetThreadDpiAwarenessContext"));
     if (setContext) setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    desk.comInitialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
     desk.standalone = standalone;
     desk.searchLabel = search;
     desk.windowLabel = window;
@@ -860,6 +917,7 @@ extern "C" bool ra_win_begin(const wchar_t *search, const wchar_t *window,
     WNDCLASS wc{};
     wc.lpfnWndProc = procedure;
     wc.hInstance = GetModuleHandle(nullptr);
+    wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(IDI_APP_ICON));
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     if (!RegisterClass(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
@@ -868,9 +926,10 @@ extern "C" bool ra_win_begin(const wchar_t *search, const wchar_t *window,
     wc.lpszClassName = L"RustDesk.RemoteApp.Picker.1";
     if (!RegisterClass(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &desk.factory))) return false;
-    desk.picker = CreateWindow(wc.lpszClassName, L"RustDesk RemoteApp", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
+    desk.picker = CreateWindow(wc.lpszClassName, L"RemoteApp", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
         CW_USEDEFAULT, CW_USEDEFAULT, 620, 360, nullptr, nullptr, wc.hInstance, nullptr);
     if (!desk.picker) return false;
+    taskbarIdentity(desk.picker, L"RustDesk.RemoteApp.Picker");
     desk.search = CreateWindowEx(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE |
         ES_AUTOHSCROLL, 0, 0, 600, 30, desk.picker, nullptr, wc.hInstance, nullptr);
     if (!desk.search) return false;
@@ -911,8 +970,8 @@ extern "C" void ra_win_catalog(const wchar_t *title) {
     ra_win_show();
 }
 
-extern "C" void ra_win_auto(uint32_t id, const wchar_t *title) {
-    desk.names[id] = title;
+extern "C" void ra_win_auto(uint32_t id, const wchar_t *title, uint64_t token) {
+    desk.names[id] = {title, token};
     desk.enqueue({0, 0, kOpen, id});
 }
 
@@ -924,7 +983,7 @@ extern "C" void ra_win_choice(uint32_t id, uint64_t token, const wchar_t *name, 
     choice.window = id;
     choice.token = token;
     if (id) {
-        desk.names[id] = title;
+        desk.names[id] = {*title ? title : name};
         auto prefix = choice.name + L" \u2014 ";
         choice.detail = choice.title.compare(0, prefix.size(), prefix) == 0 ?
             choice.title.substr(prefix.size()) : choice.title;
@@ -950,13 +1009,26 @@ extern "C" void ra_win_activate(uint32_t stream) {
 }
 
 extern "C" bool ra_win_open(uint32_t stream, uint32_t id) {
-    if (!desk.names.count(id)) return false;
+    auto entry = desk.names.find(id);
+    if (entry == desk.names.end()) return false;
     auto root = std::make_unique<Surface>();
     root->stream = stream;
-    auto title = L"RustDesk  |  " + desk.names.at(id);
+    const auto &title = entry->second.title;
     if (!CreateWindow(kClass, title.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                       980, 680, nullptr, nullptr, GetModuleHandle(nullptr), root.get())) return false;
     auto hwnd = root->hwnd;
+    auto appId = L"RustDesk.RemoteApp.Window." + std::to_wstring(reinterpret_cast<UINT_PTR>(hwnd));
+    taskbarIdentity(hwnd, appId.c_str());
+    auto token = entry->second.launchToken;
+    for (const auto &choice : desk.choices) {
+        if (token ? choice.token != token : choice.window != id) continue;
+        root->icon = windowIcon(choice);
+        if (root->icon) {
+            SendMessage(hwnd, WM_SETICON, ICON_BIG, (LPARAM)root->icon);
+            SendMessage(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)root->icon);
+        }
+        break;
+    }
     if (auto menu = GetSystemMenu(hwnd, FALSE)) {
         AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenu(menu, MF_STRING, kShowApps, L"Remote apps...");
@@ -1048,4 +1120,5 @@ extern "C" void ra_win_end() {
     for (auto font : {desk.font, desk.smallFont, desk.heading, desk.searchFont, desk.symbol})
         if (font) DeleteObject(font);
     if (desk.factory) desk.factory->Release();
+    if (desk.comInitialized) CoUninitialize();
 }

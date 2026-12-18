@@ -838,7 +838,7 @@ fn run(
                             scanning = true;
                             unsafe { ra_scan(ctx.0, grid) };
                         } else {
-                            list_windows(ctx.0, &tx, AppCatalog::new(), false);
+                            list_windows(ctx.0, &tx, AppCatalog::new(), app.grid_catalog);
                         }
                     }
                     Some(Union::Launch(token)) if id != 0 && !windows.contains_key(&id) => {
