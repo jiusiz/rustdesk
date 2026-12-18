@@ -8,6 +8,8 @@ use crate::server::{
 use base::message_proto::{
     AppCatalog, AppGeometry, AppWindow, InstalledApp, LoginRequest, RemoteApp, SupportedDecoding,
 };
+#[cfg(any(windows, test))]
+use hbb_common::tokio::{sync::OnceCell, task::spawn_blocking};
 use hbb_common::{anyhow::anyhow, log, tokio::time::Instant, ResultType};
 #[cfg(feature = "hwcodec")]
 use scrap::codec::{EncoderApi, EncoderCfg};
@@ -28,7 +30,10 @@ type AddWindow = extern "C" fn(Handle, u32, *const c_char);
 type AddApp = extern "C" fn(Handle, u64, *const c_char, bool, *const u8, usize);
 type Deliver = extern "C" fn(Handle, *const u8, usize, u32, u32, i32, i32, u32, u32);
 extern "C" {
+    #[cfg(target_os = "macos")]
     fn ra_available() -> bool;
+    #[cfg(windows)]
+    fn ra_probe_capture(result: *mut CaptureProbe) -> bool;
     fn ra_create() -> Handle;
     fn ra_destroy(context: Handle);
     fn ra_list(context: Handle, add: AddWindow, out: Handle) -> i32;
@@ -100,8 +105,81 @@ unsafe fn ra_launch(context: Handle, token: u64) -> bool {
     launch_from_catalog(context, token, start)
 }
 
+#[cfg(target_os = "macos")]
 pub fn available() -> bool {
     unsafe { ra_available() }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct CaptureProbe {
+    tid: u32,
+    init: i32,
+    session_name: i32,
+    session_factory: i32,
+    check: i32,
+    supported: i32,
+    item_name: i32,
+    item_factory: i32,
+}
+
+#[cfg(windows)]
+fn probe_windows_capture() -> bool {
+    use crate::platform::windows::{get_current_process_session_id, is_root};
+
+    let mut probe = CaptureProbe::default();
+    let available = unsafe { ra_probe_capture(&mut probe) };
+    let details = format!(
+        "RemoteApp WGC probe pid={} tid={} session={:?} local_system={} \
+         init=0x{:08X} session_name=0x{:08X} session_factory=0x{:08X} \
+         check=0x{:08X} supported={} item_name=0x{:08X} item_factory=0x{:08X} available={available}",
+        std::process::id(),
+        probe.tid,
+        get_current_process_session_id(),
+        is_root(),
+        probe.init,
+        probe.session_name,
+        probe.session_factory,
+        probe.check,
+        probe.supported,
+        probe.item_name,
+        probe.item_factory,
+    );
+    if available {
+        log::info!("{details}");
+    } else {
+        hbb_common::throttled_log!(Duration::from_secs(5), warn, "{details}");
+    }
+    available
+}
+
+#[cfg(any(windows, test))]
+async fn capture_available(supported: &OnceCell<()>, probe: fn() -> bool) -> bool {
+    // A failed WinRT probe must leave the next connection free to try again.
+    supported
+        .get_or_try_init(|| async {
+            match spawn_blocking(probe).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(()),
+                Err(err) => {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(5),
+                        warn,
+                        "RemoteApp WGC probe worker failed: {err}"
+                    );
+                    Err(())
+                }
+            }
+        })
+        .await
+        .is_ok()
+}
+
+#[cfg(windows)]
+pub async fn windows_available() -> bool {
+    static SUPPORTED: OnceCell<()> = OnceCell::const_new();
+    capture_available(&SUPPORTED, probe_windows_capture).await
 }
 
 struct Capture(Handle);
@@ -727,7 +805,7 @@ impl Host {
             *slot = None;
         }
         if slot.is_none() {
-            if !app.list() || !available() {
+            if !app.list() {
                 return;
             }
             let (commands, rx) = mpsc::sync_channel(128);
@@ -1044,6 +1122,14 @@ mod tests {
     use base::message_proto::{supported_decoding::PreferCodec, Chroma, CodecAbility, Message};
     use hbb_common::protobuf::Message as _;
     use scrap::{codec::Decoder, CodecFormat, ImageFormat, ImageRgb};
+
+    #[tokio::test]
+    async fn remote_app_retries_failed_capture_probes_and_reuses_success() {
+        let supported = OnceCell::new();
+        assert!(!capture_available(&supported, || false).await);
+        assert!(capture_available(&supported, || true).await);
+        assert!(capture_available(&supported, || false).await);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

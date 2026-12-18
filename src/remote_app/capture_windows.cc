@@ -42,20 +42,42 @@ using Frame = void (*)(void *, const uint8_t *, size_t, uint32_t, uint32_t, int3
                        uint32_t);
 using Geometry = void (*)(void *, uint32_t, uint32_t, const char *);
 
-template <typename T, size_t N> bool factory(const wchar_t (&name)[N], ComPtr<T> &out) {
+struct FactoryStatus {
+    HRESULT name = E_PENDING;
+    HRESULT activation = E_PENDING;
+};
+
+struct CaptureProbe {
+    DWORD tid = 0;
+    HRESULT init = E_PENDING;
+    FactoryStatus session;
+    HRESULT check = E_PENDING;
+    int32_t supported = -1;
+    FactoryStatus item;
+};
+
+template <typename T, size_t N>
+bool factory(const wchar_t (&name)[N], ComPtr<T> &out, FactoryStatus *status = nullptr) {
     HSTRING_HEADER header{};
     HSTRING text = nullptr;
-    return SUCCEEDED(WindowsCreateStringReference(name, N - 1, &header, &text)) &&
-           SUCCEEDED(RoGetActivationFactory(text, IID_PPV_ARGS(out.ReleaseAndGetAddressOf())));
+    HRESULT hr = WindowsCreateStringReference(name, N - 1, &header, &text);
+    if (status) status->name = hr;
+    if (FAILED(hr)) return false;
+    hr = RoGetActivationFactory(text, IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
+    if (status) status->activation = hr;
+    return SUCCEEDED(hr);
 }
 
-bool supported() {
+bool supported(CaptureProbe &probe) {
     ComPtr<Capture::IGraphicsCaptureSessionStatics> session;
     ComPtr<IGraphicsCaptureItemInterop> interop;
     boolean yes = false;
-    return factory(L"Windows.Graphics.Capture.GraphicsCaptureSession", session) &&
-           SUCCEEDED(session->IsSupported(&yes)) && yes &&
-           factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop);
+    if (!factory(L"Windows.Graphics.Capture.GraphicsCaptureSession", session, &probe.session))
+        return false;
+    probe.check = session->IsSupported(&yes);
+    if (FAILED(probe.check)) return false;
+    probe.supported = yes;
+    return yes && factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop, &probe.item);
 }
 
 template <typename T> void closeObject(ComPtr<T> &value) {
@@ -317,14 +339,14 @@ struct Session {
 };
 } // namespace
 
-extern "C" bool ra_available() {
-    static bool available = [] {
-        HRESULT init = RoInitialize(RO_INIT_MULTITHREADED);
-        bool ok = (SUCCEEDED(init) || init == RPC_E_CHANGED_MODE) && supported();
-        if (SUCCEEDED(init)) RoUninitialize();
-        return ok;
-    }();
-    return available;
+extern "C" bool ra_probe_capture(CaptureProbe *result) {
+    CaptureProbe probe;
+    probe.tid = GetCurrentThreadId();
+    probe.init = RoInitialize(RO_INIT_MULTITHREADED);
+    bool ok = (SUCCEEDED(probe.init) || probe.init == RPC_E_CHANGED_MODE) && supported(probe);
+    if (SUCCEEDED(probe.init)) RoUninitialize();
+    *result = probe;
+    return ok;
 }
 extern "C" Session *ra_create() {
     if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return nullptr;

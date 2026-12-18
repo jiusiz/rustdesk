@@ -4678,9 +4678,21 @@ pub async fn handle_hash(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> bool {
-    if lc.read().unwrap().remote_app_only() && !hash.supports_remote_app_only {
-        interface.on_error("Remote apps are unavailable");
-        return false;
+    if lc.read().unwrap().remote_app_only() {
+        if !hash.supports_remote_app_only {
+            hbb_common::throttled_log!(
+                Duration::from_secs(5),
+                warn,
+                "RemoteApp handshake received supports_remote_app_only=false, stopping before login"
+            );
+            interface.on_error("Remote apps are unavailable");
+            return false;
+        }
+        hbb_common::throttled_log!(
+            Duration::from_secs(5),
+            debug,
+            "RemoteApp handshake received supports_remote_app_only=true"
+        );
     }
     lc.write().unwrap().hash = hash.clone();
     // Take care of password application order

@@ -604,7 +604,7 @@ impl Connection<'_> {
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
-            #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
+            #[cfg(all(target_os = "macos", feature = "flutter"))]
             supports_remote_app_only: crate::remote_app::host::available(),
             ..Default::default()
         };
@@ -1652,6 +1652,17 @@ impl Connection<'_> {
         }
         self.ip = addr.ip().to_string();
         let mut msg_out = Message::new();
+        #[cfg(all(windows, feature = "flutter"))]
+        {
+            self.hash.supports_remote_app_only = crate::remote_app::host::windows_available().await;
+            hbb_common::throttled_log!(
+                Duration::from_secs(5),
+                debug,
+                "RemoteApp handshake sending pid={} supports_remote_app_only={}",
+                std::process::id(),
+                self.hash.supports_remote_app_only
+            );
+        }
         msg_out.set_hash(self.hash.clone());
         self.send(msg_out).await;
         self.get_api_server();
@@ -2161,7 +2172,7 @@ impl Connection<'_> {
             platform_additions.insert("support_view_camera".into(), json!(true));
         }
         #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
-        if crate::remote_app::host::available() {
+        if self.hash.supports_remote_app_only {
             platform_additions.insert("remote_app".into(), json!("1"));
         }
         #[cfg(target_os = "macos")]
@@ -3430,10 +3441,12 @@ impl Connection<'_> {
             match msg.union {
                 #[cfg(all(any(windows, target_os = "macos"), feature = "flutter"))]
                 Some(message::Union::RemoteApp(app))
-                    if matches!(
-                        self.authed_conn_type(),
-                        Some(AuthConnType::Remote | AuthConnType::RemoteApp)
-                    ) && self.peer_keyboard_enabled() =>
+                    if self.hash.supports_remote_app_only
+                        && matches!(
+                            self.authed_conn_type(),
+                            Some(AuthConnType::Remote | AuthConnType::RemoteApp)
+                        )
+                        && self.peer_keyboard_enabled() =>
                 {
                     if app.has_input() {
                         self.update_auto_disconnect_timer();
