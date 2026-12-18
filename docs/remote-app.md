@@ -60,6 +60,17 @@ xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -mmacosx-version-min=14.0 \
 "$TMPDIR/RemoteAppPreview"
 ```
 
+macOS 14.4 及以上可运行下列原生回归测试。它创建两个部分重叠的纯色窗口，检查主视频与浮层截图是否各自保留原图，并验证改标题后仍能区分可点击区域与遮挡区域。测试只查询鼠标落点，不发送点击。
+
+```sh
+xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -mmacosx-version-min=14.4 \
+  examples/remote_app_macos_test.mm -framework AppKit -framework QuartzCore -framework CoreAudio \
+  -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework ApplicationServices \
+  -o "$TMPDIR/RemoteAppTest" && "$TMPDIR/RemoteAppTest"
+```
+
+通过 RemoteApp 验收输入时，在 VS Code 中交替点击两个文件标签，让窗口标题连续变化。再在编辑区右击，点选「命令面板」，按 Esc 后立即切换文件。菜单打开时主画面应保持原尺寸，菜单里不应出现缩小的编辑器。关闭菜单后第一次左击就应切换文件。
+
 ## 构建与回归
 
 macOS ARM64 依照本分支的 Flutter 工作流，在构建副本中应用 Flutter 3.44 补丁和 macOS 12.3 部署目标，使用匹配的桥接文件。Xcode 27 需要把相同的部署目标传给 Pods。旧系统仍可使用原有桌面功能。独立应用连接遇到旧客户端或不支持的系统会提示不可用并断开。
@@ -90,15 +101,16 @@ cargo test --locked --lib --features flutter,hwcodec,vram -- remote_app session_
 - 主控端在 List 中附带当前 `scrap::Decoder` 可用的 `SupportedDecoding`。被控端复用 `scrap::Encoder` 的偏好和能力选择、`video_service` 的内存输入配置、像素转换和编码实现。每个窗口独立创建编码器和解码器。支持 VP8、VP9、AV1 及双方可用的 H.264、H.265。无对端能力时使用 VP9 4:2:0。硬件编码创建失败或主控端请求回退时，该窗口改用 VP9 4:2:0。应用流不参与普通桌面的全局编码投票。
 - Windows 复用 RustDesk 的硬件配置加载和内存输出解码器。Win32 原生窗口接收 BGRA 并交给 Direct2D，未启用 Flutter 显存纹理解码链路。能协商到 H.264/H.265 本身不能证明 Windows 已使用硬件解码。
 - 每条应用连接有独立的 `VideoQoS`，使用原版的图像质量、定制帧率、延迟回包以及超时反馈。主流采集上限 60 FPS，非活动窗口上限约 12.5 FPS。沿用普通原生桌面的节奏，连接从视频队列取走一帧即可继续编码。每个表面最多一帧正在编码或等待本地出队，采集期间覆盖未编码样本。桌面的 `video_ack_required` 不控制应用流。旧被控端没有 `local_pacing` 时主控端继续回 ACK，解码失败仍可请求回退。参考原版 Quartz 采集和视频服务，相同像素跳过重复转换与编码，允许有延迟的编码器重复输入最多 10 帧以排空输出。改尺寸或切换编码器后强制重新编码。
-- Mac 通过辅助功能菜单与窗口通知触发重新枚举，同时保留轮询。按进程、窗口关系和命中范围核实菜单、子菜单和表单归属。独立浮层使用带透明通道的 BGRA 和 Zstd，不重复发送相同画面。Windows 用附属分层窗口显示浮层，主窗口移动或缩放时重新定位。
+- Mac 通过辅助功能菜单与窗口通知触发重新枚举，同时保留轮询。按进程、窗口关系和命中范围核实菜单、子菜单和表单归属。macOS 14.2 起，主视频和单窗口截图均关闭 [includeChildWindows](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/includechildwindows)，避免菜单伸出窗口时整组画面被缩小并重复采集。独立浮层使用带透明通道的 BGRA 和 Zstd，不重复发送相同画面。Windows 用附属分层窗口显示浮层，主窗口移动或缩放时重新定位。
 - 主窗口传输逻辑点、标题和实际像素宽高。Windows 独立窗口线程请求[每显示器 DPI 感知](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpiawarenesscontext)，用 [GetDpiForWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow) 将点换算成客户区像素，按工作区限制初始大小。跨屏时遵循 [WM_DPICHANGED](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)。主动拖动边框结束、最大化或还原时才发送调整请求，Mac 校验后通过辅助功能修改可写的窗口尺寸。受限窗口以 Mac 实际大小为准，Windows 保持宽高比。
-- Windows 用有效画面区域映射坐标，去掉黑边。Mac 先核实 PID、窗口标题、几何位置和焦点。键盘使用 [CGEvent.postToPid](https://developer.apple.com/documentation/coregraphics/cgevent/posttopid%28_%3A%29)，该接口只指定进程。鼠标经过系统命中校验后由 WindowServer 投递。无法确定目标时拒绝当次输入，保留投射。失焦或关闭时释放按键和鼠标。
+- Windows 用有效画面区域映射坐标，去掉黑边。Mac 键盘输入核实进程、标题、几何位置和文档焦点后，使用 [CGEvent.postToPid](https://developer.apple.com/documentation/coregraphics/cgevent/posttopid%28_%3A%29) 定向投递。
+- Mac 鼠标移动、按下和滚动使用 [AppKit 命中测试](https://developer.apple.com/documentation/appkit/nswindow/windownumber%28at%3Abelowwindowwithwindownumber%3A%29)核对具体窗口编号，标题变化和控件层级不会阻止已命中的点击。按下和抬起沿用 [RustDesk 的 HID 事件路径](https://github.com/rustdesk/rustdesk/blob/15624fb6f84f6edd4fc4b2e45f3ef13e168c4383/libs/enigo/src/macos/macos_impl.rs#L147-L170)。若新弹出的菜单遮住落点，或投射失焦、关闭，RemoteApp 会在最后确认的位置释放已按下的鼠标键。
 
 ## 已知限制与后续验收
 
 当前属于开发版。还需在实际 Windows 和 Mac 之间验证多屏与 DPI、窗口拖动、系统保留快捷键、切换仅查看、断线重连、弱网和长时间运行。不能用本机回环数据替代 Windows 屏幕呈现时延。
 
-菜单打开仍可能超过 100 毫秒目标。连续右击若遇到系统菜单关闭动画，下一次弹出会延后。录屏服务资源不足时，同窗口截图可以保持画面可见，帧率会降低，声音也可能中断。浮层依赖目标应用的辅助功能信息，第三方自绘弹窗、跨进程输入法候选框、独立文件选择器和复杂多文档场景需要逐项验证。不能确认归属时会漏显。鼠标仍需目标处于前台且命中正确窗口。Mac 应用可能忽略后台按键，或要求先激活文档才能显示菜单和表单。Windows 原生系统菜单或拖动期间消息循环可能暂时阻塞绘制，接收队列持续满 15 秒会结束窗口控制。
+菜单打开仍可能超过 100 毫秒目标。连续右击若遇到系统菜单关闭动画，下一次弹出会延后。录屏服务资源不足时，同窗口截图可以保持画面可见，帧率会降低，声音也可能中断。浮层依赖目标应用的辅助功能信息，第三方自绘弹窗、跨进程输入法候选框、独立文件选择器和复杂多文档场景需要逐项验证。不能确认归属时会漏显。点击主窗口时，Mac 可尝试将它抬到前面，落点仍被其他窗口遮挡时会拒绝按下。Mac 应用可能忽略后台按键，或要求先激活文档才能显示菜单和表单。Windows 原生系统菜单或拖动期间消息循环可能暂时阻塞绘制，接收队列持续满 15 秒会结束窗口控制。
 
 ## 本地验证记录
 

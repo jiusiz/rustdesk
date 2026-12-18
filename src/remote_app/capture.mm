@@ -31,6 +31,9 @@ static SCStreamConfiguration *configuration(SCContentFilter *filter, CGRect rect
     }
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.showsCursor = NO;
+    // Menus and sheets have their own surfaces. Including them here can scale
+    // the entire window group into both the main stream and the popup snapshot.
+    if (@available(macOS 14.2, *)) cfg.includeChildWindows = NO;
     if (audio) {
         cfg.capturesAudio = YES;
         cfg.excludesCurrentProcessAudio = YES;
@@ -406,7 +409,8 @@ static void windowChanged(AXObserverRef, AXUIElementRef, CFStringRef, void *opaq
     CGEventRef event = CGEventCreateMouseEvent(nullptr, self.button == 1 ? kCGEventLeftMouseUp :
         self.button == 2 ? kCGEventRightMouseUp : kCGEventOtherMouseUp, self.point,
         (CGMouseButton)(self.button - 1));
-    if (event) { CGEventPostToPid(self.inputPid, event); CFRelease(event); }
+    // A PID-only release leaves the HID button pressed after a menu opens or focus changes.
+    if (event) { CGEventPost(kCGHIDEventTap, event); CFRelease(event); }
     self.button = 0;
 }
 - (void)releaseInput {
@@ -849,6 +853,22 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_text(void *opaque, uint32_t stream
     }
 }
 
+static bool mouseHitsWindow(CGPoint point, CGWindowID window) {
+    // Quartz uses the top left of the primary screen, AppKit the bottom left.
+    NSPoint location = NSMakePoint(point.x, CGDisplayBounds(CGMainDisplayID()).size.height - point.y);
+    return [NSWindow windowNumberAtPoint:location belowWindowWithWindowNumber:0] == window;
+}
+
+static bool selectsMenuItem(pid_t pid, CGPoint point) {
+    id app = appElement(pid);
+    AXUIElementRef element = nullptr;
+    if (AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)app, point.x, point.y,
+                                         &element) != kAXErrorSuccess) return false;
+    id hit = CFBridgingRelease(element);
+    return [attribute(hit, kAXRoleAttribute) isEqual:@"AXMenuItem"] &&
+        [attribute(hit, kAXEnabledAttribute) boolValue] && ![attribute(hit, kAXChildrenAttribute) count];
+}
+
 extern "C" API_AVAILABLE(macos(14.0)) bool ra_input(void *opaque, uint32_t stream, uint32_t surface,
         int kind, uint32_t x, uint32_t y, int code, uint32_t mods) {
     @autoreleasepool {
@@ -882,15 +902,6 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_input(void *opaque, uint32_t strea
             return rootElement(root.window, true) != nil;
         }
         if (session.focused != stream) return false;
-        // A key-down may have opened a sheet. Let its matching release reach
-        // the same process while AppKit is transferring focus to the sheet.
-        bool finishingKey = kind == 7 && [session.keys containsObject:@(code)];
-        // A process can keep its own focused document after another app becomes frontmost.
-        if (!finishingKey && !rootElement(root.window, false, kind == 6 || kind == 7)) {
-            // Never replay ambiguous input. A deliberate click can reacquire the selected window.
-            if (kind == 4 && session.button == code) [session releaseButton];
-            if (kind != 3 || !rootElement(root.window, true)) return false;
-        }
         if (kind == 3 && code == 2 && !surface && !session.button) {
             for (RDAppSurface *popup in root.popups.allValues) {
                 if (popup.dismissUntil > session.lastInput) {
@@ -908,6 +919,10 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_input(void *opaque, uint32_t strea
                                     r.origin.y + (r.size.height - 1) * y / 65535.);
         if (kind == 6 || kind == 7) {
             if (code < 0 || code > 127) return false;
+            // A key-down may have opened a sheet. Let its matching release reach
+            // the same process while AppKit is transferring focus to the sheet.
+            bool finishingKey = kind == 7 && [session.keys containsObject:@(code)];
+            if (!finishingKey && !rootElement(root.window, false, true)) return false;
             if (kind == 6) [session.keys addObject:@(code)];
             else [session.keys removeObject:@(code)];
             event = CGEventCreateKeyboardEvent(nullptr, code, kind == 6);
@@ -938,39 +953,19 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_input(void *opaque, uint32_t strea
         CGEventSetFlags(event, flags);
         if ((kind >= 2 && kind <= 5) || kind == 8) {
             if (kind == 4 && session.button != code) { CFRelease(event); return false; }
-            // Targeted CGEventPostToPid delivers mouse events without an NSWindow.
-            // Post through WindowServer only if the topmost hit is this exact surface.
-            id system = CFBridgingRelease(AXUIElementCreateSystemWide());
-            AXUIElementRef element = nullptr;
-            AXError err = AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)system,
-                                                          point.x, point.y, &element);
-            id hit = CFBridgingRelease(element);
-            pid_t pid = 0;
-            if (err != kAXErrorSuccess || !hit ||
-                AXUIElementGetPid((__bridge AXUIElementRef)hit, &pid) != kAXErrorSuccess ||
-                pid != session.inputPid) {
-                if (kind == 4) [session releaseButton];
-                CFRelease(event);
-                return false;
+            // AX is only a hint for early dismissal, never a prerequisite for a click.
+            bool selected = target.menu && kind == 4 && code == 1 && selectsMenuItem(session.inputPid, point);
+            CGWindowID window = target.window.windowID;
+            bool hit = mouseHitsWindow(point, window);
+            if (kind == 3 && !surface && (!hit ||
+                NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != session.inputPid)) {
+                rootElement(root.window, true);
+                hit = mouseHitsWindow(point, window);
             }
-            bool exact = false;
-            bool selected = false;
-            for (int i = 0; hit && i < 12; ++i) {
-                NSString *role = attribute(hit, kAXRoleAttribute);
-                if (target.menu && kind == 4 && code == 1 && [role isEqual:@"AXMenuItem"]) {
-                    NSArray *children = attribute(hit, kAXChildrenAttribute);
-                    selected = [attribute(hit, kAXEnabledAttribute) boolValue] && !children.count;
-                }
-                bool padded = surface && ([role isEqual:@"AXMenu"] || [role isEqual:@"AXSheet"]);
-                if (matchesBounds(hit, r, padded)) { exact = true; break; }
-                hit = attribute(hit, kAXParentAttribute);
-            }
-            if (!exact) {
-                if (kind == 4) [session releaseButton];
-                CFRelease(event);
-                return false;
-            }
-            session.point = point;
+            // A menu can cover the original point between down and up. Finish
+            // that press at its last verified location, never at an unrelated point.
+            if (!hit && kind != 4) { CFRelease(event); return false; }
+            if (!hit) CGEventSetLocation(event, session.point);
             if (kind == 3) {
                 if (session.button) [session releaseButton];
                 NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -981,13 +976,14 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_input(void *opaque, uint32_t strea
                 session.clickPoint = point;
                 session.lastButton = session.button = code;
             }
+            if (kind == 3 || (kind == 2 && session.button)) session.point = point;
             if (kind == 3 || kind == 4) {
                 CGEventSetIntegerValueField(event, kCGMouseEventClickState, session.clicks);
                 session.lastRefresh = 0;
             }
             if (kind == 4) session.button = 0;
             CGEventPost(kCGHIDEventTap, event);
-            if (selected) {
+            if (hit && selected) {
                 // AppKit keeps a selected menu on screen during its dismissal
                 // animation. A cancelled click is reconciled by the next live shot.
                 for (RDAppSurface *popup in root.popups.allValues) {
