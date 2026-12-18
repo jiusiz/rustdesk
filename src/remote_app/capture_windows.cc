@@ -126,6 +126,7 @@ struct Stream {
     ComPtr<ID3D11Texture2D> stage;
     SizeInt32 size{};
     bool retry = false;
+    bool restarting = false;
     ~Stream() {
         closeObject(capture);
         closeObject(pool);
@@ -140,11 +141,27 @@ struct Stream {
         if (SUCCEEDED(capture.As(&options))) options->put_IsCursorCaptureEnabled(false);
         return SUCCEEDED(capture->StartCapture());
     }
-    int read(Graphics &gpu, bool popup, Frame deliver, void *out, RECT bounds) {
+    int restart(Graphics &gpu, HWND hwnd, HRESULT failure) {
+        // RO_E_CLOSED is absent from the MinGW headers.
+        constexpr HRESULT closed = static_cast<HRESULT>(0x80000013u);
+        if (restarting || failure == E_ACCESSDENIED || failure == closed) return -1;
+        // Only a broken pool needs a new capture session. Do not loop if the
+        // replacement cannot deliver even one frame of the same window.
+        restarting = true;
+        closeObject(capture);
+        closeObject(pool);
+        stage.Reset();
+        return open(gpu, hwnd) ? 0 : -1;
+    }
+    int read(Graphics &gpu, HWND hwnd, bool popup, Frame deliver, void *out, RECT bounds) {
         ComPtr<Capture::IDirect3D11CaptureFrame> frame;
         for (int i = 0; i < 2; i++) {
             ComPtr<Capture::IDirect3D11CaptureFrame> next;
-            if (FAILED(pool->TryGetNextFrame(&next))) return -1;
+            HRESULT hr = pool->TryGetNextFrame(&next);
+            if (FAILED(hr)) {
+                closeObject(frame);
+                return restart(gpu, hwnd, hr);
+            }
             if (!next) break;
             closeObject(frame);
             frame = std::move(next);
@@ -159,7 +176,8 @@ struct Stream {
                 closeObject(frame);
                 stage.Reset();
                 size = content;
-                return SUCCEEDED(pool->Recreate(gpu.runtime.Get(), kBGRA, 2, size)) ? 0 : -1;
+                HRESULT hr = pool->Recreate(gpu.runtime.Get(), kBGRA, 2, size);
+                return SUCCEEDED(hr) ? 0 : restart(gpu, hwnd, hr);
             }
             ComPtr<Direct::IDirect3DSurface> surface;
             ComPtr<DxgiAccess> access;
@@ -168,7 +186,7 @@ struct Stream {
                 FAILED(surface->QueryInterface(kAccess, reinterpret_cast<void **>(access.GetAddressOf()))) ||
                 FAILED(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf())))) {
                 closeObject(frame);
-                return -1;
+                return 0;
             }
             if (!stage) {
                 D3D11_TEXTURE2D_DESC desc{};
@@ -179,16 +197,19 @@ struct Stream {
                 if (desc.Width < (UINT)size.Width || desc.Height < (UINT)size.Height ||
                     FAILED(gpu.device->CreateTexture2D(&desc, nullptr, &stage))) {
                     closeObject(frame);
-                    return -1;
+                    return FAILED(gpu.device->GetDeviceRemovedReason()) ? -1 : 0;
                 }
             }
             gpu.context->CopyResource(stage.Get(), texture.Get());
             closeObject(frame);
         } else if (!retry || !stage)
             return 0;
-        retry = false;
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(gpu.context->Map(stage.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return -1;
+        if (FAILED(gpu.context->Map(stage.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            retry = true;
+            return FAILED(gpu.device->GetDeviceRemovedReason()) ? -1 : 0;
+        }
+        retry = restarting = false;
         auto pixels = static_cast<const uint8_t *>(mapped.pData);
         int w = size.Width & ~1, h = size.Height & ~1;
         double ratio =
@@ -257,7 +278,7 @@ bool mainWindow(HWND hwnd) {
         return false;
     auto name = className(hwnd);
     return name != L"Progman" && name != L"WorkerW" && name != L"Shell_TrayWnd" &&
-           name != L"Shell_SecondaryTrayWnd" && name != L"#32768" && !title(hwnd).empty();
+           name != L"Shell_SecondaryTrayWnd" && name != L"#32768";
 }
 struct Target {
     HWND hwnd;
@@ -310,6 +331,13 @@ template <class F> void eachWindow(F action) {
 
 #include "windows_apps.h"
 
+std::wstring windowLabel(HWND hwnd) {
+    auto label = title(hwnd);
+    if (!label.empty()) return label;
+    auto path = executable(process(hwnd));
+    return path.substr(path.find_last_of(L"\\/") + 1);
+}
+
 struct Session {
     Graphics graphics;
     AppDirectory directory;
@@ -325,7 +353,7 @@ struct Session {
     }
     void add(HWND hwnd, AddWindow report, void *out) {
         if (catalog.size() >= 256 || !mainWindow(hwnd)) return;
-        auto text = utf8(title(hwnd));
+        auto text = utf8(windowLabel(hwnd));
         if (text.empty()) return;
         uint32_t wid = 0;
         for (auto &entry : roots)
@@ -436,6 +464,7 @@ extern "C" void ra_geometry(Session *ctx, uint32_t id, Geometry emit, void *out)
     if (!root || !root->live() || IsIconic(root->hwnd) || !rect(root->hwnd, r)) return;
     int d = dpi(root->hwnd), w = MulDiv(r.right - r.left, 96, d), h = MulDiv(r.bottom - r.top, 96, d);
     auto label = title(root->hwnd);
+    if (label.empty()) label = root->lastTitle.empty() ? windowLabel(root->hwnd) : root->lastTitle;
     if (w == root->width && h == root->height && label == root->lastTitle) return;
     root->width = w;
     root->height = h;
@@ -461,7 +490,7 @@ extern "C" int ra_take(Session *ctx, uint32_t id, uint32_t surface, Frame delive
     auto root = ctx->find(id);
     if (!root || !root->live()) return -1;
     if (IsIconic(root->hwnd)) return 0;
-    if (!surface) return root->video.read(ctx->graphics, false, deliver, out, {0, 0, 1000, 1000});
+    if (!surface) return root->video.read(ctx->graphics, root->hwnd, false, deliver, out, {0, 0, 1000, 1000});
     auto it = root->children.find(surface);
     if (it == root->children.end()) return 0;
     auto &child = *it->second;
@@ -470,7 +499,7 @@ extern "C" int ra_take(Session *ctx, uint32_t id, uint32_t surface, Frame delive
     int w = r.right - r.left, h = r.bottom - r.top;
     RECT bounds{MulDiv(p.left - r.left, 1000, w), MulDiv(p.top - r.top, 1000, h),
                 MulDiv(p.right - p.left, 1000, w), MulDiv(p.bottom - p.top, 1000, h)};
-    int rc = child.video.read(ctx->graphics, true, deliver, out, bounds);
+    int rc = child.video.read(ctx->graphics, child.hwnd, true, deliver, out, bounds);
     if (rc < 0) root->children.erase(it);
     return std::max(0, rc);
 }
@@ -579,7 +608,7 @@ extern "C" int ra_match(Session *ctx, AddWindow report, void *out) {
     if (now.size() == 1) {
         for (const auto &[id, target] : ctx->catalog) {
             if (target.hwnd != *now.begin() || !target.live()) continue;
-            auto text = utf8(title(target.hwnd));
+            auto text = utf8(windowLabel(target.hwnd));
             if (text.empty()) return 0;
             report(out, id, text.c_str());
             return 1;
@@ -663,11 +692,16 @@ extern "C" bool ra_input(Session *ctx, uint32_t id, uint32_t surface, int kind, 
         return root->focused();
     }
     if (ctx->focused != id) return false;
-    if (!root->focused() && kind == 3 && !surface) SetForegroundWindow(root->hwnd);
     if (!root->focused()) {
-        ctx->release();
-        ctx->focused = id;
-        return false;
+        if (kind == 3 && !surface && !ctx->button && ctx->keys.empty()) {
+            // A foreground request may be denied. A real click can still activate
+            // this window if the exact target is under the pointer (checked below).
+            SetForegroundWindow(root->hwnd);
+        } else {
+            ctx->release();
+            ctx->focused = id;
+            return false;
+        }
     }
     if ((kind == 6 || kind == 7) && !surface) {
         if (code != kPauseScan && (code <= 0 || (code > 255 && (code >> 8) != 0xe0))) return false;
@@ -683,33 +717,29 @@ extern "C" bool ra_input(Session *ctx, uint32_t id, uint32_t surface, int kind, 
     if (kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 8) return false;
     if ((kind == 3 || kind == 4) && (code < 1 || code > 3 || (kind == 4 && ctx->button != code)))
         return false;
-    HWND target = root->hwnd;
-    if (surface) {
-        auto it = root->children.find(surface);
-        if (it == root->children.end() || !it->second->live() || !root->owns(it->second->hwnd)) {
-            if (kind == 4) {
-                ctx->release();
-                ctx->focused = id;
-            }
-            return false;
-        }
-        target = it->second->hwnd;
-    }
-    RECT bounds{};
-    if (!rect(target, bounds)) return false;
-    POINT point{bounds.left + MulDiv(x, bounds.right - bounds.left - 1, 65535),
-                bounds.top + MulDiv(y, bounds.bottom - bounds.top - 1, 65535)};
-    if (GetAncestor(WindowFromPoint(point), GA_ROOT) != target) {
+    auto missed = [&]() {
         if (kind == 4) {
             ctx->release();
             ctx->focused = id;
         }
         return false;
+    };
+    HWND target = root->hwnd;
+    if (surface) {
+        auto it = root->children.find(surface);
+        if (it == root->children.end() || !it->second->live() || !root->owns(it->second->hwnd))
+            return missed();
+        target = it->second->hwnd;
     }
+    RECT bounds{};
+    if (!rect(target, bounds)) return missed();
+    POINT point{bounds.left + MulDiv(x, bounds.right - bounds.left - 1, 65535),
+                bounds.top + MulDiv(y, bounds.bottom - bounds.top - 1, 65535)};
+    if (GetAncestor(WindowFromPoint(point), GA_ROOT) != target) return missed();
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     int px = point.x - GetSystemMetrics(SM_XVIRTUALSCREEN),
         py = point.y - GetSystemMetrics(SM_YVIRTUALSCREEN);
-    if (px < 0 || py < 0 || px >= w || py >= h) return false;
+    if (w < 2 || h < 2 || px < 0 || py < 0 || px >= w || py >= h) return missed();
     INPUT events[2]{};
     events[0].type = INPUT_MOUSE;
     events[0].mi.dx = MulDiv(px, 65535, w - 1);
@@ -724,7 +754,7 @@ extern "C" bool ra_input(Session *ctx, uint32_t id, uint32_t surface, int kind, 
         events[1].mi.mouseData = std::clamp(code, -30, 30) * WHEEL_DELTA / 3;
     }
     UINT count = kind == 2 ? 1 : 2;
-    if (SendInput(count, events, sizeof(INPUT)) != count) return false;
+    if (SendInput(count, events, sizeof(INPUT)) != count) return missed();
     if (kind == 3 || kind == 4) {
         ctx->button = kind == 3 ? code : 0;
         ctx->checkAt = 0;

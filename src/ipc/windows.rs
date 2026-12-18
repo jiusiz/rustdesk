@@ -98,15 +98,15 @@ pub(crate) fn session_helper_listener(
 #[cfg(feature = "flutter")]
 pub(crate) fn connect_session_helper(path: &str, parent: u32) -> ResultType<ConnectionClient> {
     let client = open_pipe(path)?;
-    ensure_server(&client, true)?;
     let pipe = HANDLE(client.as_raw_handle());
+    ensure_pipe_security(pipe, true)?;
     let mut pid = 0;
     let mut session = 0;
     unsafe {
         GetNamedPipeServerProcessId(pipe, &mut pid)?;
         GetNamedPipeServerSessionId(pipe, &mut session)?;
     }
-    if pid != parent || platform::get_current_process_session_id() != Some(session) {
+    if pid == 0 || pid != parent || platform::get_current_process_session_id() != Some(session) {
         bail!("Unexpected session helper launcher");
     }
     Ok(client)

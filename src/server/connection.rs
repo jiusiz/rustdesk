@@ -3458,7 +3458,8 @@ impl Connection<'_> {
                             tx,
                             app,
                             &self.lr,
-                        );
+                        )
+                        .await;
                         if list {
                             if let Some(host) = &self.remote_app {
                                 host.audio_permission(self.audio);

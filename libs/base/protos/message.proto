@@ -1025,6 +1025,7 @@ message InstalledApp {
 message AppCatalog {
   repeated AppWindow windows = 1;
   repeated InstalledApp apps = 2;
+  bool unavailable = 3; // A failed list request does not close existing streams.
 }
 
 message AppInput {
@@ -1074,6 +1075,9 @@ message RemoteApp {
   bool local_pacing = 22; // The native sender signals fetch on dequeue.
   bool include_audio = 25; // List, opt in only for application-only connections.
   bool grid_catalog = 26; // List requests window ownership and larger icons.
+  // Ack(false) requests a fresh keyframe in the current format when set.
+  // Video echoes this on a fresh encoder output so in-flight deltas don't trigger fallback.
+  bool refresh = 27;
   oneof union {
     bool list = 10;
     AppCatalog catalog = 11;

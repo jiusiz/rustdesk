@@ -32,10 +32,7 @@ struct RDInbox {
                 return;
             }
         }
-        if (pending.size() >= 256) {
-            pending.clear();
-            e = {0, 0, 9};
-        }
+        if (pending.size() >= 256 && e.kind == 2) return;
         RDQueued item{e, {}};
         if (text.length) {
             item.text.resize(text.length);

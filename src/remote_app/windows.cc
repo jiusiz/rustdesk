@@ -111,7 +111,6 @@ struct Desktop {
     std::wstring text, swapLabel, controlLabel, translateLabel;
     bool nativeKeys = false, swap = false, control = false, translate = false;
     std::map<uint32_t, WindowChoice> names;
-    bool overflow = false;
     void enqueue(Input e, std::wstring text = {}) {
         if (e.kind == 2 && !events.empty()) {
             auto &last = events.back();
@@ -120,8 +119,8 @@ struct Desktop {
                 return;
             }
         }
-        if (events.size() >= 256) overflow = true;
-        else events.push_back({e, std::move(text)});
+        if (events.size() >= 256 && e.kind == 2) return;
+        events.push_back({e, std::move(text)});
     }
 };
 
@@ -190,10 +189,7 @@ bool paint(Surface &view) {
         (float)r.right, (float)r.bottom), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         D2D1::RectF(0, 0, (float)size.cx, (float)size.cy));
     auto result = view.target->EndDraw();
-    if (result == D2DERR_RECREATE_TARGET) {
-        view.resetTarget();
-        return true;
-    }
+    if (result == D2DERR_RECREATE_TARGET) view.resetTarget();
     return SUCCEEDED(result);
 }
 
@@ -1100,17 +1096,12 @@ extern "C" void ra_win_close(uint32_t stream, uint32_t surface) {
 
 extern "C" bool ra_win_poll(Input *input) {
     MSG msg;
-    for (int n = 0; n < 64 && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE); ++n) {
+    for (int n = 0; n < 64 && desk.events.size() < 256 && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE); ++n) {
         if (msg.hwnd == desk.search && msg.message == WM_MOUSEWHEEL) msg.hwnd = desk.picker;
         if ((msg.hwnd == desk.picker || msg.hwnd == desk.search) &&
             msg.message == WM_KEYDOWN && pickerKey(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessage(&msg);
-    }
-    if (desk.overflow) {
-        desk.overflow = false;
-        *input = {0, 0, kClose};
-        return true;
     }
     if (desk.events.empty()) return false;
     *input = desk.events.front();

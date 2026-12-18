@@ -95,6 +95,13 @@ static bool unchanged(CVPixelBufferRef a, CVPixelBufferRef b) {
     return same;
 }
 
+API_AVAILABLE(macos(14.0))
+static bool captureDenied(NSError *error) {
+    return [error.domain isEqualToString:SCStreamErrorDomain] &&
+        (error.code == SCStreamErrorUserDeclined || error.code == SCStreamErrorUserStopped ||
+         error.code == SCStreamErrorMissingEntitlements);
+}
+
 @implementation RDAppSurface
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     @synchronized(self) {
@@ -123,18 +130,27 @@ static bool unchanged(CVPixelBufferRef a, CVPixelBufferRef b) {
     self.window = window;
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
     if (self.stream && CGSizeEqualToSize(self.size, window.frame.size) && self.scale == filter.pointPixelScale) return;
+    SCStreamConfiguration *cfg = configuration(filter, window.frame, false, self.audio != nil);
+    if (!cfg) {
+        // Minimize/restore can briefly report an empty frame for a live window.
+        if (!self.stream) self.stopped = YES;
+        return;
+    }
     self.previousShot = nil;
     self.staticShot = NO;
     self.size = window.frame.size;
     self.scale = filter.pointPixelScale;
-    SCStreamConfiguration *cfg = configuration(filter, window.frame, false, self.audio != nil);
-    if (!cfg) { self.stopped = YES; return; }
     self.lastFrame = 0;
     self.started = NSProcessInfo.processInfo.systemUptime;
     if (self.stream) {
         SCStream *stream = self.stream;
         [stream updateConfiguration:cfg completionHandler:^(NSError *error) {
-            if (error && self.stream == stream) self.stopped = YES;
+            if (error && self.stream == stream) {
+                // A failed resize need not stop the existing stream. Let the next
+                // discovery retry only if this is still the requested size.
+                if (captureDenied(error)) self.stopped = YES;
+                else if (CGSizeEqualToSize(self.size, window.frame.size)) self.scale = 0;
+            }
         }];
         return;
     }
@@ -371,24 +387,25 @@ static void windowChanged(AXObserverRef, AXUIElementRef, CFStringRef, void *opaq
     self.lastRefresh = NSProcessInfo.processInfo.systemUptime;
     self.updating = YES;
     if (!quick) self.lastFull = self.lastRefresh;
-    // The TCC preflight can take an entire audio block. Run it alongside
-    // discovery, but publish the catalog only after both have finished.
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    dispatch_group_t checks = dispatch_group_create();
-    __block BOOL permitted = NO;
-    dispatch_group_async(checks, queue, ^{
-        permitted = CGPreflightScreenCaptureAccess() && AXIsProcessTrusted();
-    });
+    // Check permissions on initial/full discovery, not on every menu animation.
+    BOOL checkAccess = !quick || !self.content || !self.roots.count || self.lastRefresh - self.lastFull >= 0.9;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:quick
         completionHandler:^(SCShareableContent *content, NSError *error) {
-            dispatch_group_notify(checks, queue, ^{
-                @synchronized(self) {
-                    self.failed = !permitted || error || !content;
+            BOOL revoked = captureDenied(error);
+            if (checkAccess || error || !content)
+                revoked = revoked || !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted();
+            @synchronized(self) {
+                if (revoked) {
+                    self.failed = YES;
+                    self.content = nil;
+                } else if (content && !error) {
+                    self.failed = NO;
                     self.partial = quick;
-                    self.content = self.failed ? nil : content;
-                    self.updating = NO;
+                    self.content = content;
                 }
-            });
+                // An interrupted enumeration says nothing about which windows closed.
+                self.updating = NO;
+            }
         }];
 }
 - (void)observeWindow {
@@ -537,7 +554,7 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_launch(void *opaque, uint64_t toke
     @autoreleasepool {
         SESSION;
         RDInstalledApp *entry = session.apps[@(token)];
-        if (!entry) return false;
+        if (!entry || session.failed || !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()) return false;
         RDLaunch *launch = [RDLaunch new];
         launch.entry = entry;
         session.launch = launch;
@@ -552,7 +569,7 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_launch(void *opaque, uint64_t toke
 extern "C" API_AVAILABLE(macos(14.0)) int ra_match(void *opaque, CatalogItem add, void *context) {
     @autoreleasepool {
         SESSION;
-        if (session.failed || !session.launch || !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()) return -1;
+        if (session.failed || !session.launch) return -1;
         return [session.launch match:session.processed catalog:session.catalog add:add context:context];
     }
 }
@@ -569,10 +586,14 @@ extern "C" API_AVAILABLE(macos(14.0)) int ra_list(void *opaque, CatalogItem add,
     @autoreleasepool {
         SESSION;
         [session refresh:YES];
-        for (int i = 0; i < 200 && session.updating; ++i) [NSThread sleepForTimeInterval:0.01];
-        if (session.updating || session.failed) return -1;
+        // Active captures already refresh the catalog. F5 must not stall their input/audio.
+        if (!session.content || !session.roots.count) {
+            for (int i = 0; i < 200 && session.updating; ++i) [NSThread sleepForTimeInterval:0.01];
+        }
+        SCShareableContent *content = session.content;
+        if (!content || session.failed) return -1;
         session.catalog = [NSMutableDictionary dictionary];
-        for (SCWindow *w in session.content.windows) {
+        for (SCWindow *w in content.windows) {
             SCRunningApplication *app = w.owningApplication;
             if (!w.isOnScreen || w.windowLayer != 0 || !app || app.processID == getpid()
                 || w.frame.size.width < 60 || w.frame.size.height < 40 || !app.applicationName.length) continue;
@@ -589,7 +610,8 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_open(void *opaque, uint32_t stream
     @autoreleasepool {
         SESSION;
         SCWindow *window = session.catalog[@(wid)];
-        if (!window || session.roots[@(stream)]) return false;
+        if (!window || session.roots[@(stream)] || session.failed ||
+            !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()) return false;
         for (RDAppSurface *other in session.roots.allValues)
             if (other.window.windowID == wid) return false;
         RDAppSurface *root = [RDAppSurface new];
@@ -756,7 +778,7 @@ extern "C" API_AVAILABLE(macos(14.0)) int ra_take(void *opaque, uint32_t stream,
         }
         CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)image;
         if (CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA ||
-            CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return -1;
+            CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return 0;
         CGRect r = target.window.frame, b = root.window.frame;
         deliver(context, (const uint8_t *)CVPixelBufferGetBaseAddress(buffer), CVPixelBufferGetBytesPerRow(buffer),
                 (uint32_t)CVPixelBufferGetWidth(buffer), (uint32_t)CVPixelBufferGetHeight(buffer),
@@ -882,10 +904,17 @@ extern "C" API_AVAILABLE(macos(14.0)) bool ra_input(void *opaque, uint32_t strea
         }
         // During AppKit's dismissal animation a second right click is swallowed.
         // Hold only a complete, stationary click on the same focused document.
-        if (session.waitingForUp && session.focused == stream && kind == 4 && code == 2 && !surface) {
-            session.waitingForUp = NO;
-            session.rightClick = session.clickX == x && session.clickY == y && session.clickMods == mods;
-            return true;
+        if ((session.waitingForUp || session.rightClick) && session.focused == stream && !surface) {
+            CGSize size = root.window.frame.size;
+            // Allow ordinary pointer jitter in window points, independent of Retina scale.
+            bool stationary = hypot((double(x) - session.clickX) * size.width,
+                                    (double(y) - session.clickY) * size.height) <= 3 * 65535;
+            if (stationary && kind == 2) return true;
+            if (session.waitingForUp && kind == 4 && code == 2) {
+                session.waitingForUp = NO;
+                session.rightClick = stationary && session.clickMods == mods;
+                return true;
+            }
         }
         session.waitingForUp = session.rightClick = NO;
         if (kind == 1) {

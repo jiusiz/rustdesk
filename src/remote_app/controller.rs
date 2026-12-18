@@ -14,14 +14,12 @@ use base::{
 use hbb_common::{
     log,
     protobuf::Enum,
-    tokio::{
-        sync::mpsc::{self, UnboundedSender},
-        time::timeout,
-    },
+    tokio::sync::mpsc::{self, UnboundedSender},
 };
 use scrap::{codec::Decoder, CodecFormat, ImageFormat, ImageRgb};
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -100,6 +98,15 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn status(text: &str) {
     unsafe { ra_win_catalog(wide(text).as_ptr()) }
+}
+
+fn retry_status(reason: &str) {
+    let reason = translate(reason.chars().take(320).collect());
+    status(&format!(
+        "{}  |  F5 {}",
+        reason,
+        translate("Refresh".into())
+    ));
 }
 
 fn notice(text: &str) {
@@ -254,7 +261,15 @@ fn sync_options<T: InvokeUiSession>(session: &Session<T>) {
     }
 }
 
-pub struct Controller(mpsc::Sender<RemoteApp>, std::thread::JoinHandle<()>);
+// DefWindowProc may temporarily run a nested loop while dragging a window.
+// Keep at most one missing reference per window, never a backlog of video.
+type MissedFrames = Arc<Mutex<HashMap<u32, u64>>>;
+
+pub struct Controller {
+    sender: mpsc::Sender<RemoteApp>,
+    thread: std::thread::JoinHandle<()>,
+    missed: MissedFrames,
+}
 
 impl Controller {
     pub fn start<T: InvokeUiSession>(
@@ -262,6 +277,8 @@ impl Controller {
         tx: UnboundedSender<Data>,
     ) -> Option<Self> {
         let (sender, rx) = mpsc::channel(8);
+        let missed = MissedFrames::default();
+        let pending = missed.clone();
         match std::thread::Builder::new()
             .name("remote-app".into())
             .spawn(move || {
@@ -280,7 +297,7 @@ impl Controller {
                     }
                     crate::client::get_hwcodec_config();
                     sync_options(&session);
-                    run(&session, &tx, rx, standalone);
+                    run(&session, &tx, rx, standalone, pending);
                 } else {
                     session.on_error("Remote apps are unavailable");
                 }
@@ -289,7 +306,11 @@ impl Controller {
                     log::trace!("RemoteApp connection ended");
                 }
             }) {
-            Ok(thread) => Some(Self(sender, thread)),
+            Ok(thread) => Some(Self {
+                sender,
+                thread,
+                missed,
+            }),
             Err(err) => {
                 log::warn!("Cannot create RemoteApp thread: {err}");
                 None
@@ -298,15 +319,31 @@ impl Controller {
     }
 
     pub fn finished(&self) -> bool {
-        self.1.is_finished()
+        self.thread.is_finished()
     }
 
     pub async fn receive(&self, app: RemoteApp) -> bool {
-        matches!(
-            // DefWindowProc runs a nested loop while dragging a window or using its system menu.
-            timeout(Duration::from_secs(15), self.0.send(app)).await,
-            Ok(Ok(()))
-        )
+        if app.local_pacing && app.surface == 0 && app.has_video() {
+            let mut missed = self.missed.lock().unwrap();
+            if missed.contains_key(&app.stream) {
+                // Later deltas cannot repair a gap. Let the UI drain the intact prefix.
+                return !self.sender.is_closed();
+            }
+            return match self.sender.try_send(app) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                Err(mpsc::error::TrySendError::Full(app)) => {
+                    if missed.len() < MAX_WINDOWS {
+                        missed.insert(app.stream, app.serial);
+                    }
+                    true
+                }
+            };
+        }
+        if app.has_audio() && self.sender.capacity() == 0 {
+            return !self.sender.is_closed();
+        }
+        self.sender.send(app).await.is_ok()
     }
 }
 
@@ -314,28 +351,101 @@ struct Window {
     id: u32,
     decoder: Option<Decoder>,
     audio: Option<MediaSender>,
-    fallback_requested: bool,
+    recovery: Recovery,
     image: ImageRgb,
     popups: HashSet<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Recovery {
+    Playing,
+    Refresh,
+    Fallback,
+}
+
+enum Draw {
+    Presented,
+    Buffered,
+    LostReference,
+    Unavailable,
+}
+
+fn request_frame(stream: u32, serial: u64, recovery: Recovery) -> RemoteApp {
+    let mut request = packet(stream, Union::Ack(false));
+    request.serial = serial;
+    request.refresh = recovery == Recovery::Refresh;
+    request
+}
+
+impl Recovery {
+    fn after_draw(&mut self, app: &RemoteApp, result: Draw) -> Option<RemoteApp> {
+        match result {
+            Draw::Presented => *self = Self::Playing,
+            Draw::Buffered => {}
+            Draw::LostReference | Draw::Unavailable => {
+                // Frames already in flight may depend on the same missing reference.
+                // Only a failed decode of fresh output warrants switching codecs.
+                *self = match *self {
+                    Self::Playing => Self::Refresh,
+                    Self::Refresh if app.refresh && matches!(result, Draw::LostReference) => {
+                        Self::Fallback
+                    }
+                    _ => {
+                        if app.refresh {
+                            hbb_common::throttled_log!(
+                                Duration::from_secs(5),
+                                warn,
+                                "RemoteApp cannot display refreshed stream {}",
+                                app.stream
+                            );
+                        }
+                        return None;
+                    }
+                };
+                return Some(request_frame(app.stream, app.serial, *self));
+            }
+        }
+        None
+    }
+}
+
 impl Window {
-    fn draw(&mut self, app: &RemoteApp) -> bool {
+    fn receive(&mut self, app: &RemoteApp) -> Option<RemoteApp> {
+        let result = self.draw(app);
+        if app.surface != 0 {
+            if !matches!(result, Draw::Presented) && self.popups.remove(&app.surface) {
+                unsafe { ra_win_close(app.stream, app.surface) };
+            }
+        } else if app.has_video() {
+            if let Some(request) = self.recovery.after_draw(app, result) {
+                return Some(request);
+            }
+        }
+        if app.local_pacing {
+            return None;
+        }
+        let mut ack = packet(app.stream, Union::Ack(true));
+        ack.surface = app.surface;
+        ack.serial = app.serial;
+        Some(ack)
+    }
+
+    fn draw(&mut self, app: &RemoteApp) -> Draw {
         let Some(count) = pixels(app.width, app.height) else {
-            return false;
+            return Draw::Unavailable;
         };
         let overlay;
         let data = match app.union.as_ref() {
             Some(Union::Video(video)) if app.surface == 0 => {
                 let format = CodecFormat::from(video);
                 if format == CodecFormat::Unknown {
-                    return false;
+                    return Draw::Unavailable;
                 }
-                if self.decoder.as_ref().map(Decoder::format) != Some(format) {
+                if app.refresh || self.decoder.as_ref().map(Decoder::format) != Some(format) {
                     self.decoder = Some(Decoder::new(format, None));
                 }
                 let (Some(decoder), Some(frame)) = (&mut self.decoder, video.union.as_ref()) else {
-                    return false;
+                    return Draw::Unavailable;
                 };
                 match decoder.handle_video_frame(
                     frame,
@@ -347,8 +457,8 @@ impl Window {
                     Ok(true)
                         if self.image.w == app.width as usize
                             && self.image.h == app.height as usize => {}
-                    Ok(false) if !self.image.raw.is_empty() => return true,
-                    _ => return false,
+                    Ok(false) => return Draw::Buffered,
+                    _ => return Draw::LostReference,
                 }
                 &self.image.raw
             }
@@ -360,19 +470,22 @@ impl Window {
                     && (1..=100_000).contains(&app.extent_x)
                     && (1..=100_000).contains(&app.extent_y) =>
             {
-                self.popups.insert(app.surface);
-                if self.popups.len() > MAX_POPUPS {
-                    return false;
+                if self.popups.len() >= MAX_POPUPS && !self.popups.contains(&app.surface) {
+                    return Draw::Unavailable;
                 }
                 let Ok(bytes) = zstd::bulk::decompress(bytes, count * 4) else {
-                    return false;
+                    return Draw::Unavailable;
                 };
+                if bytes.len() != count * 4 {
+                    return Draw::Unavailable;
+                }
+                self.popups.insert(app.surface);
                 overlay = bytes;
                 &overlay
             }
-            _ => return false,
+            _ => return Draw::Unavailable,
         };
-        data.len() == count * 4
+        if data.len() == count * 4
             && unsafe {
                 ra_win_draw(
                     app.stream,
@@ -386,6 +499,11 @@ impl Window {
                     app.extent_y as i32,
                 )
             }
+        {
+            Draw::Presented
+        } else {
+            Draw::Unavailable
+        }
     }
 }
 
@@ -486,6 +604,7 @@ fn run<T: InvokeUiSession>(
     tx: &UnboundedSender<Data>,
     mut rx: mpsc::Receiver<RemoteApp>,
     standalone: bool,
+    missed: MissedFrames,
 ) {
     let mut windows = HashMap::<u32, Window>::new();
     let mut next = 0u32;
@@ -555,7 +674,7 @@ fn run<T: InvokeUiSession>(
                             id: event.x,
                             decoder: None,
                             audio: None,
-                            fallback_requested: false,
+                            recovery: Recovery::Playing,
                             image: ImageRgb::new(ImageFormat::ARGB, 1),
                             popups: HashSet::new(),
                         },
@@ -634,6 +753,14 @@ fn run<T: InvokeUiSession>(
         let app = match rx.try_recv() {
             Ok(app) => app,
             Err(mpsc::error::TryRecvError::Empty) => {
+                for (id, serial) in missed.lock().unwrap().drain() {
+                    if let Some(window) = windows.get_mut(&id) {
+                        window.recovery = Recovery::Refresh;
+                        if !send(request_frame(id, serial, Recovery::Refresh)) {
+                            break 'session;
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -657,6 +784,10 @@ fn run<T: InvokeUiSession>(
                         };
                         continue;
                     }
+                }
+                if catalog.unavailable {
+                    retry_status("Remote apps are unavailable");
+                    continue;
                 }
                 status(&if launched {
                     translate("Choose a window  |  F5 all apps".into())
@@ -685,10 +816,10 @@ fn run<T: InvokeUiSession>(
                     unsafe { ra_win_close(id, 0) }
                 }
                 if standalone && id == 0 {
-                    if !reason.is_empty() {
-                        session.on_error(&reason.chars().take(320).collect::<String>());
-                    }
-                    break;
+                    // The capture worker ended. F5 can start another one on this login.
+                    pending = None;
+                    retry_status(reason);
+                    continue;
                 }
                 if !reason.is_empty() {
                     notice(reason);
@@ -746,43 +877,10 @@ fn run<T: InvokeUiSession>(
                 let Some(window) = windows.get_mut(&id) else {
                     continue;
                 };
-                if window.fallback_requested
-                    && app.has_video()
-                    && CodecFormat::from(app.video()) != CodecFormat::VP9
-                {
-                    continue;
-                }
-                if !window.draw(&app) {
-                    if app.has_video()
-                        && !window.fallback_requested
-                        && CodecFormat::from(app.video()) != CodecFormat::VP9
-                    {
-                        window.fallback_requested = true;
-                        let mut retry = packet(id, Union::Ack(false));
-                        retry.serial = app.serial;
-                        if !send(retry) {
-                            break;
-                        }
-                        continue;
-                    }
-                    windows.remove(&id);
-                    unsafe { ra_win_close(id, 0) }
-                    notice("Cannot display window");
-                    if !send(packet(id, Union::Closed(String::new())))
-                        || !restore_picker(&windows, pending)
-                    {
+                if let Some(reply) = window.receive(&app) {
+                    if !send(reply) {
                         break;
                     }
-                    continue;
-                }
-                if app.local_pacing {
-                    continue;
-                }
-                let mut ack = packet(id, Union::Ack(true));
-                ack.surface = app.surface;
-                ack.serial = app.serial;
-                if !send(ack) {
-                    break;
                 }
             }
             _ => {}
@@ -799,6 +897,49 @@ fn run<T: InvokeUiSession>(
 mod tests {
     use super::*;
     use crate::flutter::FlutterHandler;
+
+    #[test]
+    fn decoder_waits_for_fresh_output_before_requesting_fallback() {
+        use base::message_proto::{EncodedVideoFrame, VideoFrame};
+        let mut window = Window {
+            id: 1,
+            decoder: None,
+            audio: None,
+            recovery: Recovery::Playing,
+            image: ImageRgb::new(ImageFormat::ARGB, 1),
+            popups: HashSet::new(),
+        };
+        let mut menu = packet(3, Union::Overlay(vec![0; 4].into()));
+        menu.width = 32;
+        menu.height = 32;
+        menu.extent_x = 100;
+        menu.extent_y = 100;
+        menu.surface = 1;
+        menu.serial = 9;
+        let ack = window.receive(&menu).unwrap();
+        assert!(ack.ack() && ack.surface == 1 && ack.serial == 9);
+
+        let mut video = packet(3, Union::Video(VideoFrame::new()));
+        video.width = 320;
+        video.height = 160;
+        video.serial = 10;
+        video.local_pacing = true;
+        video.mut_video().set_vp9s(Default::default());
+        assert!(window.receive(&video).is_none());
+        video.mut_video().mut_vp9s().frames.push(EncodedVideoFrame {
+            data: vec![0; 4].into(),
+            ..Default::default()
+        });
+        let retry = window.receive(&video).unwrap();
+        assert!(retry.has_ack() && !retry.ack() && retry.refresh);
+        assert_eq!((retry.stream, retry.serial), (3, 10));
+        video.serial += 1;
+        assert!(window.receive(&video).is_none());
+        video.refresh = true;
+        let fallback = window.receive(&video).unwrap();
+        assert!(fallback.has_ack() && !fallback.ack() && !fallback.refresh);
+        assert!(window.receive(&video).is_none());
+    }
 
     #[test]
     fn picker_keeps_documents_and_lists_only_apps_without_windows_below_them() {

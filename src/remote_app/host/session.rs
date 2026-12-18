@@ -81,10 +81,10 @@ impl Request {
         Ok(bytes.into())
     }
 
-    fn deliver(bytes: &[u8], host: &Host) -> ResultType<()> {
+    async fn deliver(bytes: &[u8], host: &Host) -> ResultType<()> {
         match bytes.split_first() {
             Some((&COMMAND, data)) => {
-                if !host.command(RemoteApp::parse_from_bytes(data)?) {
+                if !host.command(RemoteApp::parse_from_bytes(data)?).await {
                     bail!("RemoteApp capture queue unavailable");
                 }
             }
@@ -115,15 +115,21 @@ pub(super) async fn relay<T: AsyncRead + AsyncWrite + Unpin>(
     pipe: Framed<T, BytesCodec>,
     tx: &Sender,
     mut commands: mpsc::Receiver<Request>,
+    mut events: mpsc::UnboundedReceiver<Feedback>,
     options: OptionMessage,
 ) -> ResultType<()> {
     let (mut output, mut input) = pipe.split();
     let write = async {
         output.send(options.write_to_bytes()?.into()).await?;
-        while let Some(cmd) = commands.recv().await {
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                event = events.recv() => event.map(Request::Feedback),
+                cmd = commands.recv() => cmd,
+            };
+            let Some(cmd) = cmd else { return Ok(()) };
             output.send(cmd.encode()?).await?;
         }
-        Ok(())
     };
     let read = async {
         while let Some(bytes) = input.next().await {
@@ -152,7 +158,7 @@ pub(super) async fn capture<T: AsyncRead + AsyncWrite + Unpin>(
     let (mut output, mut input) = pipe.split();
     let read = async {
         while let Some(data) = input.next().await {
-            Request::deliver(&data?, &host)?;
+            Request::deliver(&data?, &host).await?;
         }
         Ok(())
     };
@@ -226,8 +232,16 @@ mod tests {
         let (service, worker) = tokio::io::duplex(256);
         let (out, mut video) = mpsc::unbounded_channel();
         let (tx, rx) = mpsc::channel(4);
+        let (local_tx, local_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            relay(pipe(service, MAX_FRAME), &out, rx, settings(&login)).await
+            relay(
+                pipe(service, MAX_FRAME),
+                &out,
+                rx,
+                local_rx,
+                settings(&login),
+            )
+            .await
         });
         let mut worker = pipe(worker, MAX_CONTROL);
         let first = worker.next().await.unwrap().unwrap();
@@ -248,11 +262,11 @@ mod tests {
         };
         let list = packet(0, Union::List(true));
         tx.send(Request::App(Box::new(list.clone()))).await.unwrap();
-        tx.send(Request::Feedback(Feedback::AudioPermission(false)))
-            .await
-            .unwrap();
+        local_tx.send(Feedback::AudioPermission(false)).unwrap();
         for _ in 0..2 {
-            Request::deliver(&worker.next().await.unwrap().unwrap(), &host).unwrap();
+            Request::deliver(&worker.next().await.unwrap().unwrap(), &host)
+                .await
+                .unwrap();
         }
         assert_eq!(requests.try_recv().unwrap(), list);
         assert!(matches!(

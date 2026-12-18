@@ -43,7 +43,7 @@ use windows::{
     },
 };
 
-const START_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn pipe_name(nonce: u128) -> String {
     format!(r"\\.\pipe\RustDesk-RemoteApp-{nonce:032x}")
@@ -155,21 +155,23 @@ async fn connect() -> ResultType<(Framed<Connection, BytesCodec>, Worker, bool)>
 }
 
 pub(super) async fn probe() -> ResultType<bool> {
-    let (_pipe, _worker, ok) = timeout(START_TIMEOUT, connect()).await??;
+    let (_pipe, _worker, ok) = connect().await?;
     Ok(ok)
 }
 
 pub(super) struct Bridge {
     requests: mpsc::Sender<Request>,
     task: task::JoinHandle<()>,
-    tx: Sender,
+    feedback: mpsc::UnboundedSender<Feedback>,
 }
 
 impl Bridge {
     pub(super) fn start(tx: Sender, login: &LoginRequest, running: Arc<AtomicBool>) -> Self {
         let options = session::settings(login);
         let (requests, rx) = mpsc::channel(128);
-        let reply = tx.clone();
+        // Local dequeue notices and permission changes must not compete with
+        // remote pointer events for space in the bounded input queue.
+        let (feedback, events) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             let result: ResultType<()> = async {
                 let (pipe, worker, ok) = timeout(START_TIMEOUT, connect()).await??;
@@ -182,7 +184,7 @@ impl Bridge {
                     "RemoteApp user worker ready pid={}",
                     worker.pid
                 );
-                session::relay(pipe, &tx, rx, options).await
+                session::relay(pipe, &tx, rx, events, options).await
             }
             .await;
             if !running.swap(false, Ordering::AcqRel) {
@@ -203,24 +205,25 @@ impl Bridge {
         Self {
             requests,
             task,
-            tx: reply,
+            feedback,
         }
     }
 
-    pub(super) fn command(&self, app: RemoteApp) -> bool {
-        self.requests.try_send(Request::App(Box::new(app))).is_ok()
+    pub(super) async fn command(&self, app: RemoteApp, motion: bool) -> bool {
+        let request = Request::App(Box::new(app));
+        match self.requests.try_send(request) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) if motion => true,
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                self.requests.send(request).await.is_ok()
+            }
+        }
     }
 
-    pub(super) fn feedback(&self, event: Feedback, running: &AtomicBool) {
-        // Never keep streaming if a permission revocation cannot be delivered.
-        if self.requests.try_send(Request::Feedback(event)).is_err()
-            && running.swap(false, Ordering::AcqRel)
-        {
-            self.task.abort();
-            super::send(
-                &self.tx,
-                super::packet(0, Union::Closed("Capture interrupted".into())),
-            );
+    pub(super) fn feedback(&self, event: Feedback) {
+        if self.feedback.send(event).is_err() {
+            log::trace!("RemoteApp worker ended");
         }
     }
 }

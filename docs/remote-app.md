@@ -19,7 +19,7 @@ Windows 将 WGC 使用的 CaptureService 列为[按用户运行的服务](https:
 
 按[微软的交互式服务指引](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)和 RustDesk [终端助手](../src/server/terminal_helper.rs)的进程分工，安装版 `--server` 保留认证、权限检查和网络连接。它通过 `WTSQueryUserToken` 和 `CreateProcessAsUserW` 在自身所在会话启动登录用户的 `--remote-app-worker`，通过限制访问的本机命名管道通信。
 
-- 握手时只探测 WGC，成功结果可复用，失败后下次连接重试。探测进程不会枚举窗口或采集画面。认证和键鼠权限检查通过后，首次请求目录时才启动该连接的助手，重新验证 WGC，再处理目录、启动、窗口采集、编码、应用声音和输入。断开连接后助手退出。
+- 服务启动时在后台探测 WGC，握手复用成功结果，失败后可重试。并发连接等待同一次探测，每次握手等待探测总计最多 5 秒。探测进程不会枚举窗口或采集画面。认证和键鼠权限检查通过后，首次请求目录时才启动该连接的助手，重新验证 WGC，再处理目录、启动、窗口采集、编码、应用声音和输入。断开连接后助手退出。
 - 需要目标会话有已登录用户。没有可用的用户令牌或 WGC 不可用时，不回退到桌面。普通用户的输入受 Windows 完整性级别限制，高权限窗口和 UAC 安全桌面可能无法操作。
 - 复测时在被控端服务日志中查看 `RemoteApp WGC probe`，确认助手为目标会话、`local_system=false`、`check=0x00000000`、`supported=1`、`available=true`。服务应记录 `supports_remote_app_only=true`，打开目录时应出现 `RemoteApp user worker ready`。最后确认能打开并操作普通窗口，单看探测成功无法确认出图。
 
@@ -111,17 +111,25 @@ cargo test --locked --lib --features flutter,hwcodec,vram -- remote_app session_
 - Mac 只用 ScreenCaptureKit 的独立窗口过滤器。按 [pointPixelScale](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/pointpixelscale) 采集 Retina 像素，主窗口最多 9,437,184 像素，单边最多 8192，超限按比例缩小并向下取偶数。浮层最多 2,097,152 像素。启动或更改尺寸后 200 毫秒仍无帧时允许同窗口截图补帧，超过一秒仍缺首帧时每个窗口至多重建一次流。稳定出帧后，若新输入未引起画面更新则按需探测，丢弃迟到和重复截图。静止窗口不会因为鼠标移动而重建采集流。在连续两次截图相同时，非活动窗口的补帧间隔放宽到 1 秒，活动窗口空闲时放宽到 400 毫秒。正常视频帧不经过这个限速。打开菜单时优先安排浮层截图，保留对主窗口内自绘菜单的探测。对端报告解码失败后也可对静止窗口请求一次新图。
 - 主控端在 List 中附带当前 `scrap::Decoder` 可用的 `SupportedDecoding`。被控端复用 `scrap::Encoder` 的偏好和能力选择、`video_service` 的内存输入配置、像素转换和编码实现。每个窗口独立创建编码器和解码器。支持 VP8、VP9、AV1 及双方可用的 H.264、H.265。无对端能力时使用 VP9 4:2:0。硬件编码创建失败或主控端请求回退时，该窗口改用 VP9 4:2:0。应用流不参与普通桌面的全局编码投票。
 - Windows 复用 RustDesk 的硬件配置加载和内存输出解码器。Win32 原生窗口接收 BGRA 并交给 Direct2D，未启用 Flutter 显存纹理解码链路。能协商到 H.264/H.265 本身不能证明 Windows 已使用硬件解码。
-- 每条应用连接有独立的 `VideoQoS`，使用原版的图像质量、定制帧率、延迟回包以及超时反馈。主流采集上限 60 FPS，非活动窗口上限约 12.5 FPS。沿用普通原生桌面的节奏，连接从视频队列取走一帧即可继续编码。每个表面最多一帧正在编码或等待本地出队，采集期间覆盖未编码样本。桌面的 `video_ack_required` 不控制应用流。旧被控端没有 `local_pacing` 时主控端继续回 ACK，解码失败仍可请求回退。参考原版 Quartz 采集和视频服务，相同像素跳过重复转换与编码，允许有延迟的编码器重复输入最多 10 帧以排空输出。改尺寸或切换编码器后强制重新编码。
+- 每条应用连接有独立的 `VideoQoS`，使用原版的图像质量、定制帧率、延迟回包以及超时反馈。主流采集上限 60 FPS，非活动窗口上限约 12.5 FPS。沿用普通原生桌面的节奏，连接从视频队列取走一帧即可继续编码。每个表面最多一帧正在编码或等待本地出队，采集期间覆盖未编码样本。桌面的 `video_ack_required` 不控制应用流。旧被控端没有 `local_pacing` 时主控端继续回 ACK。参考原版 Quartz 采集和视频服务，相同像素跳过重复转换与编码，允许有延迟的编码器重复输入最多 10 帧以排空输出。改尺寸或切换编码器后强制重新编码。
 - Mac 通过辅助功能菜单与窗口通知触发重新枚举，同时保留轮询。按进程、窗口关系和命中范围核实菜单、子菜单和表单归属。macOS 14.2 起，主视频和单窗口截图均关闭 [includeChildWindows](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/includechildwindows)，避免菜单伸出窗口时整组画面被缩小并重复采集。独立浮层使用带透明通道的 BGRA 和 Zstd，不重复发送相同画面。Windows 用附属分层窗口显示浮层，主窗口移动或缩放时重新定位。
 - 主窗口传输逻辑点、标题和实际像素宽高。Windows 独立窗口线程请求[每显示器 DPI 感知](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpiawarenesscontext)，用 [GetDpiForWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow) 将点换算成客户区像素，按工作区限制初始大小。跨屏时遵循 [WM_DPICHANGED](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)。主动拖动边框结束、最大化或还原时才发送调整请求，Mac 校验后通过辅助功能修改可写的窗口尺寸。受限窗口以 Mac 实际大小为准，Windows 保持宽高比。
 - Windows 用有效画面区域映射坐标，去掉黑边。Mac 键盘输入核实进程、标题、几何位置和文档焦点后，使用 [CGEvent.postToPid](https://developer.apple.com/documentation/coregraphics/cgevent/posttopid%28_%3A%29) 定向投递。
 - Mac 鼠标移动、按下和滚动使用 [AppKit 命中测试](https://developer.apple.com/documentation/appkit/nswindow/windownumber%28at%3Abelowwindowwithwindownumber%3A%29)核对具体窗口编号，标题变化和控件层级不会阻止已命中的点击。按下和抬起沿用 [RustDesk 的 HID 事件路径](https://github.com/rustdesk/rustdesk/blob/15624fb6f84f6edd4fc4b2e45f3ef13e168c4383/libs/enigo/src/macos/macos_impl.rs#L147-L170)。若新弹出的菜单遮住落点，或投射失焦、关闭，RemoteApp 会在最后确认的位置释放已按下的鼠标键。
 
+## 故障恢复
+
+- 参考原版[视频接收队列](../src/client/io_loop.rs)和[视频服务](../src/server/video_service.rs)，独立处理每个窗口。解码器暂时没有输出时保留上一次画面。队列积压时丢弃过期音频，视频出现缺口后跳过依赖缺失帧的后续画面，队列排空后为受影响的窗口请求关键帧。浮层解压、绘制失败只移除该浮层。
+- 主控端通过 `Ack(false)` 和 `refresh=true` 请求按当前编码重新生成关键帧。被控端复用最近的窗口图像或重新截取该窗口，绕过静止画面去重，并在新帧上标记 `refresh=true`。只有这张新帧仍解码失败，主控端才发原有的回退请求。旧版被控端会忽略新标志，按原有规则处理回退。升级双方后才能完整使用此恢复流程。
+- 编码器出现错误时，已经正常工作过的编码器优先用原配置重建，再根据需要回退至 VP9 4:2:0。没有产出数据包的帧由本地释放队列位置。单次采集或编码失败不会关闭整个会话。窗口已关闭、采集权限撤销、采集流确认终止时，结束对应的投射。
+- 输入拥塞时允许舍弃鼠标移动样本，按下和释放仍按顺序交付。Windows 服务将本地出队通知和权限变更与远端输入分开排队。键鼠撤权、退出和真正的连接中断仍然终止相应控制。
+- 刷新目录失败不关闭现有投射。快速重复刷新会合并，最后一次请求仍会得到处理。独立会话的采集助手退出后，选择器保留已认证的连接，按 F5 可以重新请求目录。
+
 ## 已知限制与后续验收
 
 当前属于开发版。还需在实际 Windows 和 Mac 之间验证多屏与 DPI、窗口拖动、系统保留快捷键、切换仅查看、断线重连、弱网和长时间运行。不能用本机回环数据替代 Windows 屏幕呈现时延。
 
-菜单打开仍可能超过 100 毫秒目标。连续右击若遇到系统菜单关闭动画，下一次弹出会延后。录屏服务资源不足时，同窗口截图可以保持画面可见，帧率会降低，声音也可能中断。浮层依赖目标应用的辅助功能信息，第三方自绘弹窗、跨进程输入法候选框、独立文件选择器和复杂多文档场景需要逐项验证。不能确认归属时会漏显。点击主窗口时，Mac 可尝试将它抬到前面，落点仍被其他窗口遮挡时会拒绝按下。Mac 应用可能忽略后台按键，或要求先激活文档才能显示菜单和表单。Windows 原生系统菜单或拖动期间消息循环可能暂时阻塞绘制，接收队列持续满 15 秒会结束窗口控制。
+菜单打开仍可能超过 100 毫秒目标。连续右击若遇到系统菜单关闭动画，下一次弹出会延后。录屏服务资源不足时，同窗口截图可以保持画面可见，帧率会降低，声音也可能中断。浮层依赖目标应用的辅助功能信息，第三方自绘弹窗、跨进程输入法候选框、独立文件选择器和复杂多文档场景需要逐项验证。不能确认归属时会漏显。点击主窗口时，Mac 可尝试将它抬到前面，落点仍被其他窗口遮挡时会拒绝按下。Mac 应用可能忽略后台按键，或要求先激活文档才能显示菜单和表单。Windows 原生系统菜单或拖动期间，消息循环可能暂时阻塞绘制。恢复后可能需要等待新的关键帧。
 
 ## 本地验证记录
 

@@ -707,6 +707,9 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                 }
             });
         }
+        // Probe WGC off the login path. A failed warm-up remains retryable.
+        #[cfg(all(windows, feature = "flutter"))]
+        tokio::spawn(crate::remote_app::host::windows_available());
         // Warm the DRM availability cache before any client connects, so the first connection does
         // not race a cold `_drm` probe and ship an empty display list ("No displays" + retry).
         // X11 is skipped -- probing there makes the root service open DRM readers for a path this
