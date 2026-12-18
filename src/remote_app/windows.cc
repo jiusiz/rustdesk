@@ -109,7 +109,7 @@ struct Desktop {
     std::map<Key, std::unique_ptr<Surface>> views;
     std::deque<QueuedInput> events;
     std::wstring text, swapLabel, controlLabel, translateLabel;
-    bool swap = false, control = false, translate = false;
+    bool nativeKeys = false, swap = false, control = false, translate = false;
     std::map<uint32_t, WindowChoice> names;
     bool overflow = false;
     void enqueue(Input e, std::wstring text = {}) {
@@ -784,6 +784,8 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             e.code = ((lp >> 16) & 255) | ((lp & (1 << 24)) ? 0xE000 : 0);
+            // WM_KEYDOWN reports 0x45 for both Pause and Num Lock. Preserve the full Pause make code.
+            if (desk.nativeKeys && wp == VK_PAUSE) e.code = 0xE11D45;
             e.modifiers = modifiers();
             desk.enqueue(e);
             return 0;
@@ -873,8 +875,9 @@ bool layered(Surface &view, const void *pixels) {
 }
 } // namespace
 
-extern "C" void ra_win_options(bool swap, bool control, bool translate, const wchar_t *swapLabel,
+extern "C" void ra_win_options(bool nativeKeys, bool swap, bool control, bool translate, const wchar_t *swapLabel,
                                 const wchar_t *controlLabel, const wchar_t *translateLabel) {
+    desk.nativeKeys = nativeKeys;
     desk.swap = swap;
     desk.control = control;
     desk.translate = translate;
@@ -1032,8 +1035,10 @@ extern "C" bool ra_win_open(uint32_t stream, uint32_t id) {
     if (auto menu = GetSystemMenu(hwnd, FALSE)) {
         AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenu(menu, MF_STRING, kShowApps, L"Remote apps...");
-        AppendMenu(menu, MF_STRING, kSwap, desk.swapLabel.c_str());
-        AppendMenu(menu, MF_STRING, kControl, desk.controlLabel.c_str());
+        if (!desk.nativeKeys) {
+            AppendMenu(menu, MF_STRING, kSwap, desk.swapLabel.c_str());
+            AppendMenu(menu, MF_STRING, kControl, desk.controlLabel.c_str());
+        }
         AppendMenu(menu, MF_STRING, kTranslate, desk.translateLabel.c_str());
         optionChecks(hwnd);
     }

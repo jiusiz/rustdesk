@@ -1,11 +1,11 @@
 # RemoteApp 本地开发版
 
-Windows 和 macOS 可以互为主控端与被控端，从设备列表进入「远程应用」，直接启动已安装的应用，或选择已经打开的窗口。最多同时投射三个窗口，同一应用的多个文档可以分别选择。这个入口不会打开远程桌面，也不会订阅或发送显示器画面。
+Windows 和 macOS 均支持同平台和跨平台应用投射。应用在被控端当前登录的桌面中运行，无需部署 Windows 远程桌面服务。最多同时投射三个窗口，同一应用的多个文档可以分别选择。从设备列表进入「远程应用」不会打开远程桌面，也不会订阅或发送显示器画面。
 
 ## 从设备列表连接
 
-1. 两端均使用含 P13 改动的 Flutter 客户端。Mac 被控端需要 macOS 14 或更高版本，并为 RustDesk 开启屏幕录制和辅助功能权限。Windows 被控端需要系统支持按窗口采集，最低为 Windows 10 1903。保留键鼠控制权限并关闭仅查看模式。
-2. 在设备列表中打开另一平台设备卡片的「⋮」菜单，选择「远程应用」。需要对方手动确认时，使用「请求批准 → 远程应用」。尚未记录系统类型的设备也能尝试连接。
+1. 同平台连接时将主控端更新到此版本。被控端需支持独立远程应用协议，Windows 两端都更新后可正确区分 [Pause 和 Num Lock 的扫描码](https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input)。Mac 被控端需要 macOS 14 或更高版本，并为 RustDesk 开启屏幕录制和辅助功能权限。Windows 被控端需要系统支持按窗口采集，最低为 Windows 10 1903。保留键鼠控制权限并关闭仅查看模式。
+2. 在设备列表中打开目标设备卡片的「⋮」菜单，选择「远程应用」。需要对方手动确认时，使用「请求批准 → 远程应用」。尚未记录系统类型的设备也能尝试连接，实际可用性在连接时确认。
 3. 按原有方式完成密码验证、双重验证或等待授权。在网格顶部搜索应用名称或文档标题，双击或按 Enter 打开。「窗口」区按窗口显示，每个图标下方显示应用名和文档标题。「已安装」区显示没有可选窗口的应用，标有「运行中」的应用会尝试复用已有进程。按 F5 或点击刷新按钮更新目录，Mac 也可按 ⌘R。
 4. 应用出现一个稳定的可投射窗口时自动打开。出现多个窗口时只列出这个应用的候选窗口，选择要投射的文档。已投射的窗口会回到前台。按 F5 返回完整列表。
 5. 保留选择器，可继续打开其他窗口。要调回选择器，Windows 可在投射窗口标题栏点右键选择「Remote apps...」，Mac 可用标题栏的「•••」选择「搜索应用和窗口」。也可再次点击同一设备的「远程应用」。多个窗口共用这条连接。
@@ -42,10 +42,11 @@ Mac 在所选窗口的[同一条 SCStream 上添加音频输出](https://develop
 - 授权后可以看到可选窗口的应用名和窗口标题。激活投射窗口或点击时可能改变被控端的焦点和指针，系统快捷键也可能影响其他应用。此模式不提供应用白名单或独立的安全桌面。
 - 连接时沿用 RustDesk 的画质和自定义帧率。请求列表时读取设备的编码偏好和真彩设置，并按两端实际能力为新建窗口协商编码。改动画质或编码设置后，重新连接可应用到所有窗口。
 - 默认使用 4:2:0。只有设备已开启真彩（`i444=Y`）、协商结果为 VP9 或 AV1 且解码器支持时才启用 4:4:4。选择自动编码且硬件 H.265 优先时，打开真彩也可能继续使用 4:2:0。
-- Windows 主控端的标题栏右键菜单提供「交换 Option 键和 Command 键」、Ctrl 与 Command 交换、翻译模式。沿用设备的键盘设置和互斥规则。按键映射模式由 Mac 输入源解释物理按键。翻译模式传输 Windows 已提交的 Unicode 文本，带控制键的快捷键仍使用映射。滚轮沿用反向滚动设置。
+- 按键映射遵循 [RustDesk 原版的物理键映射](https://github.com/rustdesk/rustdesk/blob/15624fb6f84f6edd4fc4b2e45f3ef13e168c4383/src/keyboard.rs#L1399-L1434)。Windows 控制 Windows 时保留扫描码和 E0 扩展标记，Mac 控制 Mac 时保留系统虚拟键码，包括 A 键的键码 0。同平台连接隐藏跨平台交换选项，保留已保存的跨平台设置和翻译模式。
+- Windows 主控端在标题栏右键菜单中切换翻译模式。控制 Mac 时还可交换 Option 与 Command、Ctrl 与 Command，沿用设备的键盘设置和互斥规则。翻译模式传输 Windows 已提交的 Unicode 文本，带控制键的快捷键仍使用映射。滚轮沿用反向滚动设置。
 - 首次激活投射或切换投射窗口时，Mac 会尝试激活并抬起对应文档。此后 Mac 前台切换到其他进程，原应用仍保留准确的文档焦点时，键盘可以定向送达。若在 Mac 上切到同应用的另一份文档，校验失败的按键会被丢弃。点击原投射窗口可尝试重新获得焦点。
 
-- Mac 主控端的「•••」提供 Ctrl 与 Command 交换以及翻译模式。物理键复用 RustDesk 的扫描码与修饰键映射。翻译模式通过 [NSTextInputClient](https://developer.apple.com/documentation/appkit/nstextinputclient) 发送输入法确认的文本。Command + W 关闭本地投射。Windows 被控端校验前台窗口及鼠标落点后调用 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)。[系统限制前台切换](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)或目标完整性级别更高时，部分输入会失败。
+- Mac 主控端在「•••」中切换翻译模式，控制 Windows 时还可交换 Ctrl 与 Command。翻译模式通过 [NSTextInputClient](https://developer.apple.com/documentation/appkit/nstextinputclient) 发送输入法确认的文本。Command + W 关闭本地投射。Windows 被控端校验前台窗口及鼠标落点后调用 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)。[系统限制前台切换](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)或目标完整性级别更高时，部分输入会失败。
 
 ## 本机预览
 
@@ -93,7 +94,7 @@ cargo test --locked --lib --features flutter,hwcodec,vram -- remote_app session_
 ## 数据和输入路径
 
 - 主控端通过当前桥接接口向 Rust 传递独立连接意图，启动前读回确认。复用既有连接协商和认证。只有被控端在登录挑战中声明 `Hash.supports_remote_app_only`，主控端才会发送 `LoginRequest.remote_app_only`。不支持时终止，防止旧端忽略未知字段后按普通桌面处理。
-- 被控端把会话类型绑定到首次登录，认证成功后用 `PeerInfo.remote_app_only` 确认，显示器列表为空。主控端同时检查平台、能力和显示器列表，再自动请求应用列表。普通桌面帧到达时直接断开。
+- 被控端把会话类型绑定到首次登录，认证成功后用 `PeerInfo.remote_app_only` 确认，显示器列表为空。主控端检查本地原生窗口支持、对端声明的 `remote_app=1`、会话类型、显示器列表和键鼠权限，再自动请求应用列表。普通桌面帧到达时直接断开。
 - 被控端不会进入显示器枚举和桌面订阅流程。独立会话拒绝切换或采集显示器、桌面输入、截图等命令。视频队列仅允许窗口消息，普通消息队列也丢弃桌面视频帧、整机音频帧及其格式消息。
 - 消息使用 libs/base/protos/message.proto 中的 RemoteApp，复用当前加密连接。窗口编号与显示器编号独立。每个连接最多三个主窗口，每个主窗口最多六个浮层。
 - Windows 使用 [CreateForWindow](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow) 和 [CreateFreeThreaded](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool.createfreethreaded) 为选定窗口采集 D3D11 帧。取最新帧，尺寸变化后重建帧池。通过窗口所有者和菜单线程归属筛选附属窗口。D3D11 暂存纹理读回内存后交给原版内存输入编码路径，尚有 GPU 到 CPU 的复制。Mac 主控端以 NSWindow 和附属 NSPanel 承载窗口与浮层，按窗口逻辑尺寸和实际像素等比排布。
@@ -115,6 +116,15 @@ cargo test --locked --lib --features flutter,hwcodec,vram -- remote_app session_
 ## 本地验证记录
 
 以下结果来自 Apple Silicon 上的开发副本。输入只发往隔离的测试文档和自建的 AppKit 窗口。加密 TCP 回环使用独立配置、一次性密码和直接设置的回环密钥，走实际登录与被控端消息处理流程，未经过公网、连接中继或 Windows 界面。
+
+### 同平台连接
+
+| 验证 | 本机结果 |
+|---|---|
+| Mac 控制 Mac | 加密回环使用客户端登录处理生成的首个目录请求。两个测试应用冷启动，三个窗口分别解码。关闭最后一个投射后用原连接重开，撤销控制权限后停止投射。全程没有桌面帧、整机音频或显示器订阅 |
+| AppKit 窗口 | A 键、右 Command、左右 Shift、Ctrl 点击、中文和表情输入、双倍像素与子窗口检查通过。同平台隐藏交换菜单后，翻译模式仍触发正确的命令 |
+| Windows 控制 Windows | 两个原生模块通过 Windows x64 交叉编译和链接。在 Mac 开发副本中单独运行 Windows 键盘映射分支，并检查 Pause、Num Lock 和 E0 扩展键的输入结构。未运行 Windows 系统或验证实际按键注入 |
+| 回归 | Rust 48 项、Flutter 41 项通过。覆盖设备卡片入口、独立会话、同平台按键和跨平台交换设置。未做两台设备之间的实机测试 |
 
 ### P13 应用网格、重复投射和窗口圆角
 

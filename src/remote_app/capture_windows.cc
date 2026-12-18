@@ -576,9 +576,15 @@ extern "C" void ra_cancel(Session *ctx) {
 }
 
 namespace {
+constexpr int kPauseScan = 0xE11D45;
 INPUT keyInput(int scan, bool down, bool unicode = false) {
     INPUT item{};
     item.type = INPUT_KEYBOARD;
+    if (!unicode && scan == kPauseScan) {
+        item.ki.wVk = VK_PAUSE;
+        item.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+        return item;
+    }
     item.ki.wScan = unicode ? scan : (scan & 255);
     item.ki.dwFlags = unicode ? KEYEVENTF_UNICODE : KEYEVENTF_SCANCODE;
     if (!unicode && (scan >> 8) == 0xe0) item.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
@@ -642,7 +648,7 @@ extern "C" bool ra_input(Session *ctx, uint32_t id, uint32_t surface, int kind, 
         return false;
     }
     if ((kind == 6 || kind == 7) && !surface) {
-        if (code <= 0 || code > 0xe0ff || (code > 255 && (code >> 8) != 0xe0)) return false;
+        if (code != kPauseScan && (code <= 0 || (code > 255 && (code >> 8) != 0xe0))) return false;
         if (kind == 7 && !ctx->keys.count(code)) return false;
         auto key = keyInput(code, kind == 6);
         if (SendInput(1, &key, sizeof(key)) != 1) return false;

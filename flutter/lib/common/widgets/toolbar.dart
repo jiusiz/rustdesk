@@ -722,8 +722,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       isDefaultConn &&
       ffiModel.keyboard &&
       !ffiModel.viewOnly &&
-      ((isWindows && pi.platform == kPeerPlatformMacOS) ||
-          (isMacOS && pi.platform == kPeerPlatformWindows)) &&
+      (isWindows || isMacOS) &&
       pi.platformAdditions['remote_app'] == '1') {
     v.add(TTextMenu(
       child: Text(translate('Apps')),

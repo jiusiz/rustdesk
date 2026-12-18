@@ -457,10 +457,12 @@ static uint32_t modifiers(NSEvent *e) {
         [window removeTitlebarAccessoryViewControllerAtIndex:0];
     NSPopUpButton *button = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 56, 24) pullsDown:YES];
     [button addItemWithTitle:@"•••"];
-    for (NSString *title in @[ self.states.lastObject, self.controlTitle, self.translateTitle ]) {
+    for (NSInteger tag : {11, 17, 18}) {
+        NSString *title = tag == 11 ? self.states.lastObject : tag == 17 ? self.controlTitle : self.translateTitle;
+        if (!title.length) continue;
         [button addItemWithTitle:title];
         NSMenuItem *item = button.lastItem;
-        item.tag = button.numberOfItems == 2 ? 11 : button.numberOfItems == 3 ? 17 : 18;
+        item.tag = tag;
         item.target = self;
         item.action = @selector(action:);
         item.state = ((item.tag == 17 && self.control) || (item.tag == 18 && self.translate))
@@ -720,13 +722,13 @@ extern "C" void ra_win_fill() {
         [ui filter];
     });
 }
-extern "C" void ra_win_options(bool, bool control, bool translate, const unichar *,
+extern "C" void ra_win_options(bool nativeKeys, bool, bool control, bool translate, const unichar *,
                                const unichar *controlLabel, const unichar *translateLabel) {
     VIEWER;
     onMain(^{
         ui.control = control;
         ui.translate = translate;
-        ui.controlTitle = label(controlLabel);
+        ui.controlTitle = nativeKeys ? @"" : label(controlLabel);
         ui.translateTitle = label(translateLabel);
         for (NSWindow *w in ui.views.allValues)
             if (!w.parentWindow) [ui configure:w];

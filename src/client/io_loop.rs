@@ -2709,12 +2709,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 .flatten()
                 .unwrap_or_default()
                 .to_string();
-            self.peer_info.remote_app = ((cfg!(windows) && pi.platform == crate::common::PLATFORM_MACOS)
-                || (cfg!(target_os = "macos") && pi.platform == crate::common::PLATFORM_WINDOWS))
-                && platform_additions
-                    .get("remote_app")
-                    .and_then(|v| v.as_str())
-                    == Some("1");
+            self.peer_info.remote_app =
+                cfg!(all(feature = "flutter", any(windows, target_os = "macos")))
+                    && platform_additions
+                        .get("remote_app")
+                        .and_then(|v| v.as_str())
+                        == Some("1");
             self.peer_info.support_view_camera = platform_additions
                 .get("support_view_camera")
                 .map(|v| v.as_bool())

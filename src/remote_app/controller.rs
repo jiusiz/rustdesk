@@ -62,6 +62,7 @@ extern "C" {
     fn ra_win_fill();
     fn ra_win_geometry(stream: u32, width: u32, height: u32, title: *const u16);
     fn ra_win_options(
+        native_keys: bool,
         swap: bool,
         control: bool,
         translate: bool,
@@ -226,15 +227,25 @@ pub fn list<T: InvokeUiSession>(session: &Session<T>) -> base::message_proto::Me
     message(list_request(session))
 }
 
+fn native_keyboard<T: InvokeUiSession>(session: &Session<T>) -> bool {
+    #[cfg(windows)]
+    let local = crate::common::PLATFORM_WINDOWS;
+    #[cfg(target_os = "macos")]
+    let local = crate::common::PLATFORM_MACOS;
+    session.lc.read().unwrap().info.platform == local
+}
+
 fn sync_options<T: InvokeUiSession>(session: &Session<T>) {
+    let native = native_keyboard(session);
     #[cfg(windows)]
     let swap = session.swap_alt_meta_enabled();
     #[cfg(target_os = "macos")]
     let swap = false;
     unsafe {
         ra_win_options(
+            native,
             swap,
-            session.get_toggle_option("allow_swap_key".into()),
+            !native && session.get_toggle_option("allow_swap_key".into()),
             session.get_keyboard_mode() == "translate",
             wide(&translate("Swap Option and Command keys".into())).as_ptr(),
             wide(&translate("Swap control-command key".into())).as_ptr(),
@@ -394,17 +405,24 @@ fn mapped_key<T: InvokeUiSession>(session: &Session<T>, code: i32) -> Option<i32
     Some(event.chr() as i32)
 }
 
-fn input<T: InvokeUiSession>(session: &Session<T>, event: Input) -> Option<RemoteApp> {
-    let kind = app_input::Kind::from_i32(match event.kind {
-        13 => 8,
-        14 => 9,
-        k => k,
-    })?;
+fn input_codes<T: InvokeUiSession>(session: &Session<T>, event: &Input) -> Option<(i32, u32)> {
     let mut code = event.code;
     if matches!(event.kind, 5 | 13) && session.get_reverse_mouse_wheel() == "Y" {
         code = code.saturating_neg();
     }
-    if matches!(event.kind, 6 | 7) {
+    let key = matches!(event.kind, 6 | 7);
+    if !key && event.modifiers & !1 == 0 {
+        return Some((code, event.modifiers));
+    }
+    // Like keyboard::_map_keyboard_mode, retain E0 scan codes and Mac key code zero.
+    if native_keyboard(session) {
+        let flags = event.modifiers;
+        // The Win32 viewer distinguishes right Ctrl/Alt/Win. AppInput uses one flag per pair.
+        #[cfg(windows)]
+        let flags = (flags & 0xf) | ((flags >> 3) & 0xe);
+        return Some((code, flags));
+    }
+    if key {
         code = mapped_key(session, code)?;
     }
     let mut modifiers = event.modifiers & 1;
@@ -438,6 +456,16 @@ fn input<T: InvokeUiSession>(session: &Session<T>, event: Input) -> Option<Remot
             };
         }
     }
+    Some((code, modifiers))
+}
+
+fn input<T: InvokeUiSession>(session: &Session<T>, event: Input) -> Option<RemoteApp> {
+    let kind = app_input::Kind::from_i32(match event.kind {
+        13 => 8,
+        14 => 9,
+        k => k,
+    })?;
+    let (code, modifiers) = input_codes(session, &event)?;
     let mut app = packet(
         event.stream,
         Union::Input(AppInput {
@@ -805,6 +833,49 @@ mod tests {
             ]
         );
         assert_eq!(choices(&catalog, false).len(), 2);
+    }
+
+    #[test]
+    fn same_platform_keeps_native_keys_and_modifier_clicks() {
+        let session = Session::<FlutterHandler>::default();
+        #[cfg(windows)]
+        let (platform, cases) = (
+            "Windows",
+            [
+                (0x1e, 1, 1),
+                (0xe01d, 16, 2),
+                (0xe038, 32, 4),
+                (0xe05c, 64, 8),
+                (0xe04d, 2 | 32, 2 | 4),
+                (0xe11d45, 0, 0),
+                (0x45, 0, 0),
+            ],
+        );
+        #[cfg(target_os = "macos")]
+        let (platform, cases) = (
+            "Mac OS",
+            [(0, 1, 1), (62, 2, 2), (61, 4, 4), (54, 8, 8), (124, 6, 6)],
+        );
+        {
+            let mut lc = session.lc.write().unwrap();
+            let config = lc.get_config();
+            config.info.platform = platform.into();
+            // A previous cross-platform connection may have enabled the swap.
+            config.allow_swap_key.v = true;
+        }
+        for (key, flags, expected) in cases {
+            for (kind, code) in [(6, key), (7, key), (3, 1), (4, 1)] {
+                let event = Input {
+                    stream: 1,
+                    kind,
+                    code,
+                    modifiers: flags,
+                    ..Default::default()
+                };
+                let app = input(&session, event).unwrap();
+                assert_eq!((app.input().code, app.input().modifiers), (code, expected));
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -578,7 +578,7 @@ abstract class BasePeerCard extends StatelessWidget {
       BuildContext context) async {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
-      if (_supportsRemoteApps)
+      if (canOfferRemoteApps)
         _connectCommonAction(context, translate('Remote apps'), remoteApp: true),
       _transferFileAction(context),
       if (!isViewCameraMenuHidden()) _viewCameraAction(context),
@@ -608,12 +608,13 @@ abstract class BasePeerCard extends StatelessWidget {
     return menuItems;
   }
 
-  bool get _supportsRemoteApps =>
+  // A saved card has no live capabilities. The handshake checks the host.
+  bool get canOfferRemoteApps =>
       !isWeb &&
-      ((isWindows &&
-              (peer.platform.isEmpty || peer.platform == kPeerPlatformMacOS)) ||
-          (isMacOS &&
-              (peer.platform.isEmpty || peer.platform == kPeerPlatformWindows)));
+      (isWindows || isMacOS) &&
+      (peer.platform.isEmpty ||
+          peer.platform == kPeerPlatformWindows ||
+          peer.platform == kPeerPlatformMacOS);
 
   MenuEntryButton<String> _connectCommonAction(
     BuildContext context,
@@ -680,7 +681,7 @@ abstract class BasePeerCard extends StatelessWidget {
       padding: menuPadding,
       entries: [
         action('Connect'),
-        if (_supportsRemoteApps)
+        if (canOfferRemoteApps)
           _connectCommonAction(context, translate('Remote apps'),
               remoteApp: true, loginMethod: 'request-approval'),
         action('Transfer file', isFileTransfer: true),

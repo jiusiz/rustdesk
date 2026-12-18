@@ -7,7 +7,7 @@ import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_test/flutter_test.dart' hide isWindows, isMacOS;
 
 class _Binding extends Fake implements RustdeskImpl {
   final events = StreamController<EventToUI>.broadcast();
@@ -105,6 +105,17 @@ class _Binding extends Fake implements RustdeskImpl {
 }
 
 void main() {
+  test('device cards offer remote apps for same and cross-platform peers', () {
+    bool offersApps(String platform) => RecentPeerCard(
+            peer: Peer.fromJson({'id': '123456', 'platform': platform}))
+        .canOfferRemoteApps;
+
+    for (final platform in ['Windows', 'Mac OS', '']) {
+      expect(offersApps(platform), isWindows || isMacOS, reason: platform);
+    }
+    expect(offersApps('Linux'), isFalse);
+  });
+
   for (final platform in ['Mac OS', 'Windows', 'unknown']) {
     final supported = platform != 'unknown';
     testWidgets(
